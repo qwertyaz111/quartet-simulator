@@ -34,6 +34,7 @@
         #toggle-text { font-size: 12px; font-weight: bold; color: #666; background: #eee; padding: 4px 10px; border-radius: 10px; white-space: nowrap; }
         .collapsed #ui-content { display: none; }
         .panel-tabs { display: flex; gap: 6px; margin-top: 6px; }
+        .panel-tabs.credits-active { position: sticky; bottom: -40px; background: rgba(255, 255, 255, 0.95); padding: 6px 0; z-index: 10; }
         .panel-tab { flex: 1; padding: 5px 4px; border-radius: 6px; border: 1px solid #e5e5e5; background: #f7f7f7; cursor: pointer; font-size: 11px; font-weight: normal; color: #999; }
         .panel-tab.active { background: #ececec; color: #555; border-color: #ddd; }
         .credit-item { background: #f9f9f9; border: 1px solid #eee; border-radius: 12px; padding: 12px; margin-bottom: 10px; font-size: 12px; color: #444; line-height: 1.7; text-align: left; }
@@ -3063,6 +3064,7 @@ function init() {
         document.getElementById('tab-credits').style.display = isSettings ? 'none' : '';
         document.getElementById('tab-btn-settings').classList.toggle('active', isSettings);
         document.getElementById('tab-btn-credits').classList.toggle('active', !isSettings);
+        document.querySelector('.panel-tabs').classList.toggle('credits-active', !isSettings);
     };
     window.togglePanel = () => {
         const panel = document.getElementById('ui-panel');
