@@ -453,25 +453,25 @@ function buildBowTable(st, notes) {
     let cum = 0;
     for (let k = 0; k < nSteps; k++) {
         const t = (k + 0.5) * dt;
-        let sp = 0.45;
+        let sp = 0.62;
         for (let idx = st.startIdx; idx <= st.endIdx; idx++) {
             const nn = notes[idx];
             const onSec = beatToSec(nn.beat) - beatToSec(st.startBeat);
             const ndSec = spanSec(nn.beat, nn.dur);
-            let amp = idx === st.startIdx ? 1.55 : 1.05;
+            let amp = idx === st.startIdx ? 0.92 : 0.58;
             const pN = notes[idx - 1];
             if (!pN || nn.beat - (pN.beat + pN.dur) >= 0.75
-                || Math.abs(nn.beat % 4) < 1e-6 || ndSec >= 1.2) amp += 0.65;
-            else if (Math.abs(nn.beat % 1) < 1e-6) amp += 0.30;
-            const dA = (t - onSec - 0.062) / 0.070;
+                || Math.abs(nn.beat % 4) < 1e-6 || ndSec >= 1.2) amp += 0.36;
+            else if (Math.abs(nn.beat % 1) < 1e-6) amp += 0.16;
+            const dA = (t - onSec - 0.058) / 0.095;
             sp += amp * Math.exp(-dA * dA);
             if (ndSec >= 1.2) {
                 const dS = (t - onSec - ndSec * 0.55) / (ndSec * 0.22);
-                sp += 0.45 * Math.exp(-dS * dS);
+                sp += 0.30 * Math.exp(-dS * dS);
             }
         }
         const dE = (st.durSec - t) / 0.055;
-        sp *= 1 - 0.45 * Math.exp(-dE * dE);
+        sp *= 1 - 0.32 * Math.exp(-dE * dE);
         cum += sp * dt;
         table[k + 1] = cum;
     }
@@ -496,9 +496,13 @@ function buildStrokes(notes, isCello) {
         // 発音同期: 速い連続音 (0.26秒以下) 以外は音ごとに弓を返す。
         // 速い一弓の中は拍頭・4音で区切り、返しが拍に合うようにする
         const prevSec = prev ? spanSec(prev.beat, prev.dur) : 99;
-        const fastLegato = !!cur && gap < 0.25 && nSec <= 0.26 && prevSec <= 0.30
-            && i - cur.startIdx < 4 && wouldSec <= 1.2
-            && !(i - cur.startIdx >= 2 && Math.abs(n.beat % 1) < 1e-6);
+        // natural bow tuning 2026-12-15: フレーズ単位のグルーピング
+        const leapSemi = prev ? Math.abs(n.midi - prev.midi) : 99;
+        const fastLegato = !!cur && ((gap < 0.25 && nSec <= 0.26 && prevSec <= 0.30)
+                || (gap < 0.12 && nSec <= 0.42 && prevSec <= 0.45 && leapSemi >= 1 && leapSemi <= 7))
+            && i - cur.startIdx < 4 && wouldSec <= 1.6
+            && !(i - cur.startIdx >= 2 && Math.abs(n.beat % 4) < 1e-6)
+            && !(i - cur.startIdx >= 3 && Math.abs(n.beat % 1) < 1e-6);
         if (!cur || gap >= 0.5 || repSame || !fastLegato || n.art !== cur.art) {
             // アーティキュレーション（arco/tremolo/pizz）の境界はストロークの境界にする
             cur = { startIdx: i, startBeat: n.beat, endBeat: n.beat + n.dur, dir: (strokes.length % 2 === 0) ? 1 : -1, art: n.art };
@@ -1248,28 +1252,51 @@ function refreshUpperBody(entry, Rq, headQ, faceQ) {
 }
 // 椅子（背もたれが奏者の後ろに来るよう rotY を合わせる）
 function makeChair(x, z, rotY) {
-    // オーケストラ椅子: クッション座面+幕板+背柱2本と背板2枚+テーパー脚4本（貫なし）
+    // オーケストラ椅子（実物比）: 座面高45cm・幅46cm・奥行39cm、全体高約84cm。
+    // 厚い座クッション+ウォーターフォール前縁、鋼管フレーム、後脚から続く背柱、
+    // 腰を支える幅38cmの単一背パッド（肘掛け・貫なし）。奏者は座面前半に座る。
     const g = new THREE.Group();
-    const mat = new THREE.MeshPhongMaterial({ color: 0x3a3f4a });
-    const cushion = new THREE.MeshPhongMaterial({ color: 0x2e323b });
-    g.add(box(0.44, 0.045, 0.42, cushion, 0, CHAIR_H - 0.0225, 0));       // 座面クッション（上面=CHAIR_H）
-    g.add(box(0.40, 0.055, 0.38, mat, 0, CHAIR_H - 0.072, 0));            // 幕板フレーム
-    [-0.185, 0.185].forEach(dx => {
-        const post = box(0.035, 0.46, 0.035, mat, dx, CHAIR_H + 0.21, -0.195);
-        post.rotation.x = -0.06; g.add(post);                              // 背柱（わずかに後傾）
+    const frame = new THREE.MeshPhongMaterial({ color: 0x24272e, shininess: 55 });
+    const cushion = new THREE.MeshPhongMaterial({ color: 0x30343e, shininess: 18 });
+    const shell = new THREE.MeshPhongMaterial({ color: 0x1d2026 });
+    const tube = (ax, ay, az, bx, by, bz, rTop, rBottom) => {
+        const a = new THREE.Vector3(ax, ay, az), b = new THREE.Vector3(bx, by, bz);
+        const len = a.distanceTo(b);
+        const m = new THREE.Mesh(new THREE.CylinderGeometry(rTop, rBottom, len, 12), frame);
+        m.position.copy(a).add(b).multiplyScalar(0.5);
+        m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), a.sub(b).normalize());
+        g.add(m); return m;
+    };
+    // 座クッション（上面=CHAIR_H=0.45）: 後部は僅かに高く、前縁は丸く落ちる
+    const seat = box(0.46, 0.042, 0.36, cushion, 0, CHAIR_H - 0.021, -0.015);
+    seat.rotation.x = 0.025; g.add(seat);
+    const waterfall = new THREE.Mesh(new THREE.CylinderGeometry(0.023, 0.023, 0.44, 14), cushion);
+    waterfall.rotation.z = Math.PI / 2;
+    waterfall.position.set(0, CHAIR_H - 0.027, 0.165); g.add(waterfall);
+    g.add(box(0.42, 0.018, 0.35, shell, 0, CHAIR_H - 0.052, -0.015)); // 座裏シェル
+    // 座下フレーム（幕板の塊ではなく左右・前後の細いレール）
+    [-0.20, 0.20].forEach(dx => g.add(box(0.026, 0.034, 0.36, frame, dx, CHAIR_H - 0.075, -0.01)));
+    g.add(box(0.40, 0.030, 0.026, frame, 0, CHAIR_H - 0.075, 0.155));
+    g.add(box(0.40, 0.030, 0.026, frame, 0, CHAIR_H - 0.075, -0.175));
+    // 脚: 上太・下細のテーパー鋼管、僅かに外開き。足先グライドは脚下端と一致
+    [-1, 1].forEach(sx => {
+        tube(sx * 0.20, CHAIR_H - 0.06, 0.155, sx * 0.225, 0.012, 0.19, 0.0145, 0.0105);
+        tube(sx * 0.20, CHAIR_H - 0.06, -0.175, sx * 0.225, 0.012, -0.21, 0.0145, 0.0105);
+        [[sx * 0.225, 0.19], [sx * 0.225, -0.21]].forEach(([gx, gz]) => {
+            const glide = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.023, 0.012, 12), shell);
+            glide.position.set(gx, 0.006, gz); g.add(glide);
+        });
+        // 背柱は後脚の延長として座後部から立ち上がり、約7°後傾
+        tube(sx * 0.20, CHAIR_H - 0.08, -0.18, sx * 0.185, 0.84, -0.245, 0.0125, 0.0145);
     });
-    [0.30, 0.13].forEach(dy => {
-        const slat = box(0.40, 0.09, 0.028, cushion, 0, CHAIR_H + dy, -0.195 - dy * 0.06);
-        slat.rotation.x = -0.06; g.add(slat);                              // 背板（上・下）
+    // 背パッド: 中央+左右を僅かに回した3分割で横方向の湾曲を作る（腰支持、肩甲骨下まで）
+    const backC = box(0.21, 0.175, 0.034, cushion, 0, 0.725, -0.222);
+    backC.rotation.x = -0.12; g.add(backC);
+    [-1, 1].forEach(sx => {
+        const wing = box(0.105, 0.165, 0.030, cushion, sx * 0.148, 0.725, -0.233);
+        wing.rotation.set(-0.12, -sx * 0.30, 0); g.add(wing);
+        g.add(box(0.07, 0.026, 0.018, frame, sx * 0.155, 0.725, -0.252)); // 背パッド取付ブラケット
     });
-    [-1, 1].forEach(sx => [-1, 1].forEach(sz => {
-        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.023, CHAIR_H - 0.09, 8), mat);
-        leg.position.set(sx * 0.185, (CHAIR_H - 0.09) / 2, sz * 0.175);
-        leg.rotation.z = sx * 0.045; leg.rotation.x = -sz * 0.045;         // 脚は僅かに外開き
-        g.add(leg);
-        const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.012, 10), mat);
-        pad.position.set(sx * 0.195, 0.006, sz * 0.185); g.add(pad);       // 足パッド
-    }));
     g.position.set(x, 0, z);
     g.rotation.y = rotY || 0;
     return g;
@@ -1289,9 +1316,9 @@ function buildChairs() {
     chairMeshes = [];
     SEATS.forEach(seat => {
         const rotY = Math.atan2(FOCUS.x - seat.x, FOCUS.z - seat.z);
-        // 椅子は奏者より 0.10m 後ろへ: 弦楽器奏者は座面の前半（前縁寄り）に座る
+        // 椅子は奏者より 0.015m 後ろへ: 座面前縁は大腿前半の下、背は腰の後方に置く
         const dir = new THREE.Vector3(FOCUS.x - seat.x, 0, FOCUS.z - seat.z).normalize();
-        const chair = makeChair(seat.x - dir.x * 0.10, seat.z - dir.z * 0.10, rotY);
+        const chair = makeChair(seat.x - dir.x * 0.015, seat.z - dir.z * 0.015, rotY);
         chairMeshes.push(chair);
         stageGroup.add(chair);
     });
@@ -2217,14 +2244,14 @@ function slideAt(entry, idx, beat, contactStage, uStage) {
         const pN = notes[idx - 1], nN = notes[idx + 1];
         const dPrev = pN ? spanSec(pN.beat, pN.dur) : 99;
         const dNext = nN ? spanSec(nN.beat, nN.dur) : 99;
-        if (dSec <= 0.24 && dPrev <= 0.30 && dNext <= 0.30) { const sp2 = Math.sin(Math.PI * Math.pow(phase, 0.8)); lift = sp2 * sp2 * 0.011; }
+        if (dSec <= 0.28 && dPrev <= 0.34 && dNext <= 0.34) { const phaseL = clamp01(phase - 0.075 / Math.max(dSec, 0.01)); const sp2 = Math.sin(Math.PI * Math.pow(phaseL, 0.8)); const uB = clamp01((phaseL - 0.16) / 0.68); const airB = (uB <= 0 || uB >= 1) ? 0 : Math.pow(Math.sin(Math.PI * uB), 1.6); const hB = Math.max(0.006, Math.min(0.011, 0.005 + dSec * 0.018)) * (st.intense !== undefined ? 0.85 + 0.30 * st.intense : 1); lift = airB * hB; }
     } else {
         // フレーズの切れ目 (0.5秒以上の休み): 弓を少し浮かせて次の弓の開始位置へ置き直す
         const nxt = notes[idx + 1];
         if (nxt) {
             const gapSecTotal = beatToSec(nxt.beat) - beatToSec(g.beat + g.dur);
             if (gapSecTotal >= 0.5) {
-                const tSec = beatToSec(beat) - beatToSec(g.beat + g.dur);
+                const tSec = Math.max(0, beatToSec(beat) - beatToSec(g.beat + g.dur) - 0.075);
                 const nSt = strokes[NOTE_STROKE[partIdx][idx + 1]];
                 const sp = Math.min(1, tSec / 1.0);
                 const endC = st.dir * halfCur, startC = -nSt.dir * halfOf(nSt);
@@ -2232,7 +2259,7 @@ function slideAt(entry, idx, beat, contactStage, uStage) {
                 let liftEnv;
                 if (gapSecTotal <= 2.5) liftEnv = Math.sin(Math.PI * Math.min(1, (tSec / gapSecTotal) * 1.12));
                 else liftEnv = Math.max(Math.sin(Math.PI * Math.min(1, tSec / 0.9)), Math.sin(Math.PI * Math.min(1, (gapSecTotal - tSec) / 0.9)));
-                lift = liftEnv * 0.022;
+                lift = liftEnv * 0.008;
             }
         }
     }
@@ -2260,20 +2287,20 @@ function slideAt(entry, idx, beat, contactStage, uStage) {
     const barHead = Math.abs(g.beat % 4) < 1e-6;
     let bite = 0;
     if (sounding && g.art !== 2) {
-        const biteAmp = (phraseHead || barHead || spanSec(g.beat, g.dur) >= 1.2) ? 1.50
-            : Math.abs(g.beat % 1) < 1e-6 ? 0.95 : 0.60;
+        const biteAmp = (phraseHead || barHead || spanSec(g.beat, g.dur) >= 1.2) ? 1.05
+            : Math.abs(g.beat % 1) < 1e-6 ? 0.68 : 0.42;
         const ageB = Math.max(0, ageNoteSec - 0.004);
-        bite = biteAmp * (spanSec(g.beat, g.dur) < 0.26 ? 0.70 : 1.0)
-            * smooth(Math.min(1, ageB / 0.055)) * Math.exp(-ageB / 0.13);
-        press += 0.42 * bite;
-        slide += st.dir * 0.010 * bite; // 噛んだ瞬間に弓が一瞬速く進む
+        bite = biteAmp * (spanSec(g.beat, g.dur) < 0.26 ? 0.55 : 1.0)
+            * smooth(Math.min(1, ageB / 0.055)) * Math.exp(-ageB / 0.16);
+        press += 0.30 * bite;
+        slide += st.dir * 0.006 * bite; // 噛んだ瞬間に弓が一瞬速く進む
     }
     // デタシェ: 短い分離音の切れ目で弓が一瞬軽くなる（端点微分ゼロの包絡）
     if (sounding && g.art === 0) {
         const dS = spanSec(g.beat, g.dur);
         if (dS > 0.24 && dS <= 0.55 && phase > 0.72) {
             const u = (phase - 0.72) / 0.28;
-            lift += Math.sin(Math.PI * u) * 0.006;
+            lift += 0; // detache stays on string
             press -= 0.18 * Math.sin(Math.PI * u);
         }
     }
@@ -2810,11 +2837,19 @@ function posePlayer(entry, beat, active, cue, pi) {
             grip.copy(sm.grip); inst.lastLeftTarget.copy(sm.left);
         }
     }
+    // 平滑化後の到達クランプ: スプリングの行き過ぎで低身長時に腕長を超えないよう最終目標も97%以内へ
+    {
+        const gv2 = grip.clone().sub(S0);
+        const maxD2 = armTotalLen(person) * 0.97;
+        if (gv2.length() > maxD2) grip.copy(S0).addScaledVector(gv2.normalize(), maxD2);
+    }
     inst.lastGripTarget = grip; inst.lastGripRatio = grip.distanceTo(S0) / armTotalLen(person);
     poseLimb(person, person.arms[0], S0, grip, isCello ? poleDir(person, -1.4, -0.30 - slide * 0.8, -0.40 + slide * 0.5) : bowArmPole(person, slide, sa.press));
     const S1 = shoulderPos(person, 1);
     poseLimb(person, person.arms[1], S1, inst.lastLeftTarget, entry.kind === 'cello' ? celloLeftArmPole(person) : leftArmPole(person));
     const aimStage = localToStage(person, aimLocal.x, aimLocal.y, aimLocal.z);
+    if (g.art !== 2 && sa.lift > 0) aimStage.addScaledVector(
+        inst.liftDir.clone().applyQuaternion(person.quaternion), sa.lift * 0.82);
     if (endLd) {
         if (END_LIFT > 0) aimStage.addScaledVector(endLd, END_LIFT * 0.85); // 弓全体が手と一緒に浮く（先端側は僅かに小さく）
         if (endRt) aimStage.lerp(endRt.aim, END_FADE);
