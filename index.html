@@ -3341,9 +3341,11 @@ function animate() {
     }
     poseAll(beat, active, cueArg);
 
-    // 三人称は床ドン式：全員の胴体の中心を注視点にし、距離を保って回る
+    // 三人称は床ドン式：全員の胴体の中心（静止時の位置）を注視点にし、距離を保って回る。
+    // 演奏中の体の揺れに注視点を追従させると画面全体が揺れて見えるため、
+    // 席位置と胴体の基準高さから求めた固定の中心を使う（奏者の動き自体はそのまま）。
     const centerPos = new THREE.Vector3();
-    persons.forEach(en => { en.person.updateWorldMatrix(true, true); centerPos.add(en.person.torsoParts.getWorldPosition(new THREE.Vector3())); });
+    persons.forEach(en => { centerPos.add(new THREE.Vector3(en.person.position.x, en.person.position.y + en.person.torsoParts.userData.basePos.y, en.person.position.z)); });
     if (persons.length) centerPos.multiplyScalar(1 / persons.length);
     if (currentView === '3rd') {
         rotation.x = Math.max(-Math.PI * 0.499, Math.min(Math.PI * 0.499, rotation.x));
