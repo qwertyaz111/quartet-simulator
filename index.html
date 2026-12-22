@@ -824,6 +824,9 @@ function createMannequin(color, heightCm, gender, name, role) {
     const head = new THREE.Mesh(new THREE.SphereGeometry(headH * 0.8, 16, 16), bodyMat);
     head.position.y = (h - headH * 0.5) - eyeY;
     headBox.add(head);
+    group.headSphere = head;
+    group.headRadius = headH * 0.8;
+    group.eyeLocalY = 0;
     [-1, 1].forEach(side => {
         const eye = new THREE.Mesh(new THREE.SphereGeometry(headH * 0.12, 12, 12), eyeMat);
         eye.position.set(side * (headH * 0.28), 0, (headH * 0.7));
@@ -832,7 +835,7 @@ function createMannequin(color, heightCm, gender, name, role) {
     group.add(headBox);
     group.headParts = headBox;
 
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(headH * 0.3, headH * 0.3, neckH, 16), bodyMat);
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry((torsoDepth) * 0.5, (torsoDepth) * 0.5, neckH, 16), bodyMat);
     neck.position.y = h - headH - (neckH * 0.5);
     neck.userData.basePos = neck.position.clone();
     group.add(neck);
@@ -842,6 +845,7 @@ function createMannequin(color, heightCm, gender, name, role) {
     torso.position.y = legH + (torsoH * 0.5);
     torso.userData.basePos = torso.position.clone();
     group.add(torso);
+    group.torsoParts = torso;
     group.torsoMesh = torso;
 
     group.arms = [];
@@ -3218,7 +3222,7 @@ function updateScene() {
 function refreshViewVisibility() {
     persons.forEach(en => {
         const isSelf = currentView === en.role + '1'; // 一人称の時だけ自分の頭を隠す
-        if (en.person.headParts) en.person.headParts.visible = !isSelf;
+        if (en.person.headParts) en.person.headParts.visible = true;
         if (en.person.nameTag) en.person.nameTag.visible = !isSelf;
     });
 }
@@ -3269,7 +3273,7 @@ function shareToX() {
 // ===== カメラ操作（シリーズ共通：全視点でピッチ±1.35、一人称ロール0） =====
 function setupControls() {
     const c = document.getElementById('canvas-container');
-    const clampPitch = () => { rotation.x = Math.max(-1.35, Math.min(1.35, rotation.x)); };
+    const clampPitch = () => { rotation.x = ((typeof currentView === 'undefined' || currentView === '3rd')) ? Math.max(-Math.PI * 0.499, Math.min(Math.PI * 0.499, rotation.x)) : rotation.x; };
     const move = (dx, dy) => { rotation.y -= dx * 0.005; rotation.x -= dy * 0.005; clampPitch(); };
     c.addEventListener('mousedown', () => isDragging = true);
     window.addEventListener('mouseup', () => isDragging = false);
@@ -3337,13 +3341,17 @@ function animate() {
     }
     poseAll(beat, active, cueArg);
 
-    const centerPos = new THREE.Vector3(0, 0.9, 0.3);
+    // 三人称は床ドン式：全員の胴体の中心を注視点にし、距離を保って回る
+    const centerPos = new THREE.Vector3();
+    persons.forEach(en => { en.person.updateWorldMatrix(true, true); centerPos.add(en.person.torsoParts.getWorldPosition(new THREE.Vector3())); });
+    if (persons.length) centerPos.multiplyScalar(1 / persons.length);
     if (currentView === '3rd') {
+        rotation.x = Math.max(-Math.PI * 0.499, Math.min(Math.PI * 0.499, rotation.x));
         camera.up.set(0, 1, 0);
         camera.position.set(
-            centerPos.x + Math.sin(rotation.y) * camDist,
+            centerPos.x + Math.sin(rotation.y) * Math.cos(rotation.x) * camDist,
             centerPos.y + Math.sin(rotation.x) * camDist,
-            centerPos.z + Math.cos(rotation.y) * camDist
+            centerPos.z + Math.cos(rotation.y) * Math.cos(rotation.x) * camDist
         );
         camera.lookAt(centerPos);
     } else if (currentView.endsWith('3')) {
@@ -3354,24 +3362,39 @@ function animate() {
             const target = self.person.headParts.getWorldPosition(new THREE.Vector3());
             target.y -= 0.12;
             camera.position.set(
-                target.x + Math.sin(rotation.y) * viewDist,
+                target.x + Math.sin(rotation.y) * Math.cos(rotation.x) * viewDist,
                 target.y + Math.sin(rotation.x) * viewDist,
-                target.z + Math.cos(rotation.y) * viewDist
+                target.z + Math.cos(rotation.y) * Math.cos(rotation.x) * viewDist
             );
             camera.lookAt(target);
         }
     } else {
-        const self = persons.find(en => en.role === currentView[0]);
-        if (self) {
-            camera.up.set(0, 1, 0);
-            self.person.headParts.getWorldPosition(camera.position);
-            // 一人称: 基本向きは頭のワールド向きから得た視線方向（顔の前方=ローカル+z）のヨー・ピッチに一致させ、ドラッグ回転はその上に乗せる
-            const headQ = self.person.headParts.getWorldQuaternion(new THREE.Quaternion());
-            const gaze = new THREE.Vector3(0, 0, 1).applyQuaternion(headQ);
-            const baseQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.asin(Math.max(-1, Math.min(1, gaze.y))), Math.atan2(-gaze.x, -gaze.z), 0, 'YXZ'));
-            const opQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(rotation.x, rotation.y, 0, 'YXZ'));
-            camera.quaternion.copy(baseQ).multiply(opQ);
-            camera.rotation.z = 0;
+        const _en = persons.find(en => en.role === currentView[0]);
+        if (_en) {
+
+        const self = _en.person;
+        // 地平線が傾かないよう、視点の「上」は常に世界の上方向に揃える
+        camera.up.set(0, 1, 0);
+        // カメラは頭球の表面に置き、頭部は残す。
+        // ドラッグで見回すと、カメラ自体が球面の上を移動して外向きに見る（首を回す感じ）
+        const _headR = self.headRadius;
+        const _centerY = self.headSphere.position.y;
+        const _basePitch = Math.asin(Math.max(-1, Math.min(1, (self.eyeLocalY - _centerY) / _headR))); // 初期位置＝両目の真ん中
+        // 上下は真上・真下の±90°まで（カメラが頭球の一番上・一番下に来る所で止まる）
+        const _pitchLimit = Math.PI / 2 - 0.001;
+        rotation.x = Math.max(-_pitchLimit - _basePitch, Math.min(_pitchLimit - _basePitch, rotation.x));
+        const _pitch = rotation.x + _basePitch;
+        const _dirLocal = new THREE.Vector3(
+            Math.sin(rotation.y) * Math.cos(_pitch),
+            Math.sin(_pitch),
+            Math.cos(rotation.y) * Math.cos(_pitch)
+        );
+        const _camLocal = new THREE.Vector3(0, _centerY, 0).addScaledVector(_dirLocal, _headR);
+        self.headParts.updateWorldMatrix(true, false);
+        camera.position.copy(self.headParts.localToWorld(_camLocal));
+        const _dirWorld = _dirLocal.clone().transformDirection(self.headParts.matrixWorld);
+        camera.lookAt(camera.position.clone().add(_dirWorld));
+    
         }
     }
     renderer.render(scene, camera);
