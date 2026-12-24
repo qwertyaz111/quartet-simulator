@@ -1119,10 +1119,12 @@ function createMannequin(color, heightCm, gender, name, role) {
     group.headSphere = head;
     group.headRadius = headH * 0.8;
     group.eyeLocalY = 0;
+    group.eyeParts = [];
     [-1, 1].forEach(side => {
         const eye = new THREE.Mesh(new THREE.SphereGeometry(headH * 0.12, 12, 12), eyeMat);
         eye.position.set(side * (headH * 0.28), 0, (headH * 0.7));
         headBox.add(eye);
+        group.eyeParts.push(eye);
     });
     group.add(headBox);
     group.headParts = headBox;
@@ -3051,12 +3053,13 @@ function posePlayer(entry, beat, active, cue, pi) {
         const br = Math.sin(bt * Math.PI * 2 / 4.2 + ph);
         const idleQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.007 * br, 0, 0.004 * Math.sin(bt * Math.PI * 2 / 5.1 + ph)));
         const idleHeadQ = idleQ.clone().multiply(cueHeadQ(cue ? cue[pi] : null));
+        entry.cameraGaze = cue && cue[pi] ? { yaw: cue[pi].yaw, pitch: cue[pi].pitch } : { yaw: 0, pitch: 0 };
         refreshUpperBody(entry, idleQ, idleHeadQ, idleHeadQ);
         entry.lastSway = null; entry.inst.pizzPull = 0; entry.inst.idleBreath = br;
         poseArmsRest(entry); return;
     }
     const { g, idx } = groupAt(entry.partIdx, beat);
-    if (!g) { refreshUpperBody(entry, IDENTITY_Q, IDENTITY_Q, cueHeadQ(cue ? cue[pi] : null)); entry.lastSway = null; poseArmsRest(entry); return; }
+    if (!g) { entry.cameraGaze = cue && cue[pi] ? { yaw: cue[pi].yaw, pitch: cue[pi].pitch } : { yaw: 0, pitch: 0 }; refreshUpperBody(entry, IDENTITY_Q, IDENTITY_Q, cueHeadQ(cue ? cue[pi] : null)); entry.lastSway = null; poseArmsRest(entry); return; }
     const inst = entry.inst;
     const isCello = entry.kind === 'cello';
     // 体の揺れ: 平滑済みテーブル（拍の純粋関数）から腰・頭の回転を決めて上半身へ適用する。
@@ -3086,6 +3089,7 @@ function posePlayer(entry, beat, active, cue, pi) {
             sway.Rq.premultiply(qL); sway.headQ.premultiply(qL); face.headQ.premultiply(qL);
         }
         if (END_FADE > 0) { sway.Rq.slerp(IDENTITY_Q, END_FADE); sway.headQ.slerp(IDENTITY_Q, END_FADE); face.headQ.slerp(IDENTITY_Q, END_FADE); }
+        entry.cameraGaze = { yaw: yawOff, pitch: pitchAdd };
         refreshUpperBody(entry, sway.Rq, sway.headQ, face.headQ);
         // 修正34（2026-11-24 ユーザー指摘「めくる時、弓を持ってる方の腕が若干変」）:
         // 修正30の右肩打ち消しには評価順のバグがあった: a0.position.copy(piv).add(a0.position.clone()...)
@@ -3570,6 +3574,8 @@ function refreshViewVisibility() {
     persons.forEach(en => {
         const isSelf = currentView === en.role + '1'; // 一人称の時だけ自分の頭を隠す
         if (en.person.headParts) en.person.headParts.visible = true;
+        // 一人称では自分の目だけ映さない（頭・体・楽器と他者の目は従来通り）
+        if (en.person.eyeParts) en.person.eyeParts.forEach(eye => { eye.visible = !isSelf; });
         if (en.person.nameTag) en.person.nameTag.visible = !isSelf;
     });
 }
@@ -3708,7 +3714,9 @@ function animate() {
         const self = persons.find(en => en.role === currentView[0]);
         if (self) {
             camera.up.set(0, 1, 0);
-            const target = self.person.headParts.getWorldPosition(new THREE.Vector3());
+            // 個別三人称も静止時の頭位置を注視点に固定し、演奏の揺れで画面を揺らさない
+            const target = self.person.headParts.userData.basePos.clone()
+                .applyQuaternion(self.person.quaternion).add(self.person.position);
             target.y -= 0.12;
             camera.position.set(
                 target.x + Math.sin(rotation.y) * Math.cos(rotation.x) * viewDist,
@@ -3739,6 +3747,8 @@ function animate() {
             Math.cos(rotation.y) * Math.cos(_pitch)
         );
         const _camLocal = new THREE.Vector3(0, _centerY, 0).addScaledVector(_dirLocal, _headR);
+        // 頭の実姿勢からカメラを組む: 体の揺れ・呼吸・目線（譜面/メンバー/前・cue）に
+        // 一人称視点も引っ張られる。
         self.headParts.updateWorldMatrix(true, false);
         camera.position.copy(self.headParts.localToWorld(_camLocal));
         const _dirWorld = _dirLocal.clone().transformDirection(self.headParts.matrixWorld);
