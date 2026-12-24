@@ -1285,12 +1285,34 @@ function attachInstrument(person, kind) {
         g.add(box(0.30 * s, 0.045 * s, 0.17 * s, MAT_WOOD, 0.02 * s, 0, 0));
         g.add(box(0.30 * s, 0.02 * s, 0.03 * s, MAT_WOOD_DARK, 0.22 * s, 0.012 * s, 0));
         g.add(box(0.05 * s, 0.035 * s, 0.035 * s, MAT_WOOD_DARK, 0.38 * s, 0.015 * s, 0));
-        g.rotation.set(0, -0.55, -0.10);
-        const q = new THREE.Quaternion().setFromEuler(g.rotation);
-        // 顎基準（二重奏の実測比）: 顎乗せ点が頭中心 + (0.667, -0.727, 0.753)*headH に一致するよう逆算して置く
+        // 二重奏シミュレーター最終形の構え: 表板は外側へ約11.5°ロールし
+        // (弦の面が斜めになる)、スクロール側は約9.2°下がる。弓・左手・
+        // ピチカートの目標は楽器ローカル軸から導かれるため自動で追従する。
+        const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, -0.55, 0))
+            .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -0.16))
+            .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), 0.20));
+        g.quaternion.copy(q);
+        // 位置は顎基準を土台にしつつ、裏板が肩 (胴体上面の左前寄り) に
+        // ちゃんと乗るよう体側へ少し寄せ、高さは裏板が胴体上面に接する所で決める。
         const chinVec = new THREE.Vector3(-0.02 * s, 0.0225 * s, 0);
-        const chinTarget = headCentre.clone().add(new THREE.Vector3(0.667, -0.727, 0.753).multiplyScalar(headH));
-        g.position.copy(chinTarget).sub(chinVec.clone().applyQuaternion(q));
+        const chinW = chinVec.clone().applyQuaternion(q);
+        const pullScale = headH / 0.2054; // 158cm時の寄せ量を身長比で
+        const gX = headCentre.x + headH * 0.667 - 0.015 * pullScale - chinW.x;
+        const gZ = headCentre.z + headH * 0.753 - 0.030 * pullScale - chinW.z;
+        // 裏板 (ローカル y=-0.0225*s) のうち胴体上面 (y=legH+torsoH,
+        // |x|<=width/2, |z|<=width/4) の真上に来る部分が、浮かず・
+        // めり込まず接する高さを求める
+        const torsoTopY = u.legH + u.torsoH;
+        let gY = -Infinity;
+        for (let lx = -0.13 * s; lx <= 0.1701 * s; lx += 0.005) {
+            for (let lz = -0.085 * s; lz <= 0.0851 * s; lz += 0.005) {
+                const p = new THREE.Vector3(lx, -0.0225 * s, lz).applyQuaternion(q);
+                if (Math.abs(gX + p.x) <= u.width * 0.5 && Math.abs(gZ + p.z) <= u.width * 0.25)
+                    gY = Math.max(gY, torsoTopY - p.y);
+            }
+        }
+        if (!isFinite(gY)) gY = headCentre.y - headH * 0.727 - chinW.y;
+        g.position.set(gX, gY + 0.001, gZ);
         person.add(g);
         inst.bodyGroup = g;
         // vg ローカルの基準点と、頭（球中心）に対する相対変換を保存する。
