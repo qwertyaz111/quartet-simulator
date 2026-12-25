@@ -1010,12 +1010,29 @@ function rawSwaySignals(entry, idx, g, beat, sa) {
     const slide = entry.kind === 'cello' ? Math.max(-0.12, Math.min(0.12, sa.slide)) : sa.slide;
     const pitchTilt = tiltAt(p, idx, beat);
     const pizzGroove = g.art === 2 ? Math.exp(-Math.max(0, beatToSec(beat) - beatToSec(g.beat)) / 0.22) : 0;
+    // フレーズ頭の予備動作: 次の呼吸イベントの0.45秒前から小さく息を吸う
+    let preBreath = 0;
+    for (const eb of PART_BREATH[p]) {
+        if (eb <= beat) continue;
+        const toSec = beatToSec(eb) - beatToSec(beat);
+        if (toSec < 0.45) preBreath = Math.exp(-toSec / 0.18) * (1 - breath);
+        break;
+    }
+    // フレーズ終わりの力の抜け: 次が休符明けなら、終わり際で乗りを戻す
+    let release = 0;
+    const nxtG = PART_GROUPS[p][idx + 1];
+    if (nxtG && nxtG.beat - (g.beat + g.dur) >= 0.75) {
+        const remainSec = beatToSec(g.beat + g.dur) - beatToSec(beat);
+        if (remainSec > 0 && remainSec < 0.6) release = smooth(1 - remainSec / 0.6);
+    }
+    const waistX = (0.015 + 0.045 * energy + 0.014 * Math.sin(Math.PI * sa.progW) + 0.030 * accent
+        - 0.024 * breath - 0.075 * arch + 0.030 * pizzGroove - 0.012 * preBreath) * (1 - 0.35 * release);
     return {
-        waistX: 0.015 + 0.045 * energy + 0.014 * Math.sin(Math.PI * sa.progW) + 0.030 * accent - 0.024 * breath - 0.075 * arch + 0.030 * pizzGroove,
-        waistY: slide * 0.55,
-        waistZ: slide * 0.70 + pitchTilt,
-        headX: -0.045 * breath + 0.016 * accent - 0.055 * arch + 0.022 * pizzGroove,
-        headZ: slide * 0.30,
+        waistX,
+        waistY: slide * 0.55 * (1 - 0.25 * release),
+        waistZ: (slide * 0.70 + pitchTilt) * (1 - 0.25 * release),
+        headX: -0.045 * breath + 0.016 * accent - 0.055 * arch + 0.022 * pizzGroove - 0.020 * preBreath,
+        headZ: slide * 0.30 * (1 - 0.25 * release),
         energy, breath, accent, arch
     };
 }
@@ -1078,12 +1095,14 @@ function buildSwayTables() {
     PART_SWAY = byPart;
 }
 // 平滑済み信号を拍から引く（線形補間）
+const SWAY_LAG_SEC = [0, 0.06, 0.04, 0.12, 0.10]; // waistX, waistY, waistZ, headX, headZ
 function swaySigAt(partIdx, beat) {
     const tab = PART_SWAY[partIdx];
-    const pos = Math.max(0, Math.min(tab.n - 1, beatToSec(beat) / SWAY_DT));
-    const i0 = Math.floor(pos), i1 = Math.min(tab.n - 1, i0 + 1), f = pos - i0;
+    const sec = beatToSec(beat);
     const sig = {};
     for (let k = 0; k < 5; k++) {
+        const pos = Math.max(0, Math.min(tab.n - 1, (sec - SWAY_LAG_SEC[k]) / SWAY_DT));
+        const i0 = Math.floor(pos), i1 = Math.min(tab.n - 1, i0 + 1), f = pos - i0;
         const a = tab.data[i0 * 5 + k], b = tab.data[i1 * 5 + k];
         sig[SWAY_KEYS[k]] = a + (b - a) * f;
     }
@@ -1644,10 +1663,13 @@ function refreshUpperBody(entry, Rq, headQ, faceQ) {
             inst.celloStaticLaid = true;
         }
     } else {
-        // バイオリン/ビオラは頭に固定: 中立時の頭相対変換を現在の頭変換へ合成する
+        // バイオリン/ビオラは頭に固定: 中立時の頭相対変換を現在の頭変換へ合成する。
+        // スクロール側の慣性として、楽器の回転は胴体(Rq)と頭(headQ)の間へ僅かに寄せ、
+        // 身体の揺れに少し遅れてついてくる形にする（顎・肩の接触はほぼ保たれる範囲）。
         const g = inst.bodyGroup;
-        g.position.copy(sphereC).add(inst.headRelPos.clone().applyQuaternion(headQ));
-        g.quaternion.copy(headQ).multiply(inst.headRelQuat);
+        const instQ = Rq.clone().slerp(headQ, 0.88);
+        g.position.copy(sphereC).add(inst.headRelPos.clone().applyQuaternion(instQ));
+        g.quaternion.copy(instQ).multiply(inst.headRelQuat);
         deriveViolinPoints(inst);
     }
 }
@@ -3231,9 +3253,13 @@ function posePlayer(entry, beat, active, cue, pi) {
         aimLocal = inst.contact.clone().addScaledVector(inst.neckDir, lane);
     }
     arcoLocal.addScaledVector(inst.liftDir, sa.lift > 0 ? sa.lift : -0.004 * sa.press);
-    // 手首先行のしなり: 返しの直前に手先だけ新しい向きへ僅かに倒れ込む
-    if (sa.flex) arcoLocal.addScaledVector(U, sa.flex * 0.012)
-        .addScaledVector(inst.liftDir, Math.abs(sa.flex) * 0.004);
+    // 手首先行のしなり: 返しの直前に手先だけ新しい向きへ倒れ込み、
+    // 弓は接弦点を中心に首振りして遅れてついてくる（接点は弦の上に残る）
+    if (sa.flex) {
+        arcoLocal.addScaledVector(U, sa.flex * 0.020)
+            .addScaledVector(inst.liftDir, Math.abs(sa.flex) * 0.004);
+        aimLocal.addScaledVector(U, -sa.flex * 0.010);
+    }
     let targetLocal = arcoLocal;
     if (g.art === 2) {
         // ピッツィカートの動き（2026-11-20 ユーザー要望: 音だけでなく「動きとして」ピッツにする）:
@@ -3347,9 +3373,10 @@ function posePlayer(entry, beat, active, cue, pi) {
         if (gv2.length() > maxD2) grip.copy(S0).addScaledVector(gv2.normalize(), maxD2);
     }
     inst.lastGripTarget = grip; inst.lastGripRatio = grip.distanceTo(S0) / armTotalLen(person);
+    const elbowSlide = slide - (sa.flex || 0) * 0.06; // 肘・前腕は手首より遅れて返る
     poseLimb(person, person.arms[0], S0, grip, isCello
-        ? poleDir(person, -1.4, -0.30 - slide * 0.8 * (1 - 0.4 * sa.fastness) + (1.5 - lh.elbowLevel) * 0.12, -0.40 + slide * 0.5)
-        : bowArmPole(person, slide, sa.press, lh.elbowLevel, sa.fastness));
+        ? poleDir(person, -1.4, -0.30 - elbowSlide * 0.8 * (1 - 0.4 * sa.fastness) + (1.5 - lh.elbowLevel) * 0.12, -0.40 + elbowSlide * 0.5)
+        : bowArmPole(person, elbowSlide, sa.press, lh.elbowLevel, sa.fastness));
     const S1 = shoulderPos(person, 1);
     poseLimb(person, person.arms[1], S1, inst.lastLeftTarget, entry.kind === 'cello' ? celloLeftArmPole(person) : leftArmPole(person));
     const aimStage = localToStage(person, aimLocal.x, aimLocal.y, aimLocal.z);
