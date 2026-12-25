@@ -993,6 +993,70 @@ function archEnvAt(partIdx, beat) {
     }
     return 0;
 }
+
+// ===== 身体の動き（二重奏で採用したフレーズ単位の体重移動） =====
+// 音ごとには揺らさず、フレーズ単位で骨盤が先に動き、腰が追従する。
+// 四重奏は拍の決定的関数として事前計算する（平滑化テーブルに載せる）。
+let PART_BODY = [];
+const smooth01 = t => { t = Math.max(0, Math.min(1, t)); return t * t * (3 - 2 * t); };
+function buildBodyPlan(partIdx) {
+    const notes = PART_GROUPS[partIdx] || [];
+    const list = []; let ph = null;
+    const bpb = beatsPerBarNow();
+    for (const n of notes) {
+        const gap = ph ? n.beat - ph.end : Infinity;
+        if (!ph || gap >= 0.5 || n.beat - ph.start >= bpb * 4 - 1e-6) {
+            ph = { start: n.beat, end: n.beat + n.dur, peak: n.beat, top: -1,
+                   cue: gap >= 1.5 ? 1 : gap >= 0.5 ? 0.65 : 0.3,
+                   side: (list.length + partIdx) % 2 ? -1 : 1 };
+            list.push(ph);
+        }
+        ph.end = Math.max(ph.end, n.beat + n.dur);
+        const score = (n.dyn ?? 0.55) + (n.midi - 55) * 0.004;
+        if (score > ph.top) { ph.top = score; ph.peak = n.beat + n.dur / 2; }
+    }
+    for (const q of list) {
+        q.t0 = beatToSec(q.start); q.t1 = beatToSec(q.end);
+        const len = Math.max(0.5, q.t1 - q.t0);
+        q.tp = Math.max(q.t0 + len * 0.3, Math.min(q.t0 + len * 0.75, beatToSec(q.peak)));
+        q.weight = 0.4 + 0.6 * clamp01(q.top);
+    }
+    return list;
+}
+function bodyMotionAt(partIdx, beat) {
+    const plan = PART_BODY[partIdx] || [];
+    const out = { sway: 0, lean: 0, lift: 0, settle: 0, pulse: 0, index: -1 };
+    if (!plan.length) return out;
+    const sec = beatToSec(beat), LEAD = 0.6;
+    let i = 0;
+    while (plan[i + 1] && plan[i + 1].t0 - LEAD <= sec) i++;
+    const ph = plan[i], prev = plan[i - 1];
+    out.index = i;
+    const len = Math.max(0.5, ph.t1 - ph.t0);
+    const T = Math.max(0.9, Math.min(2.6, 0.7 * len));
+    const amp = q => q ? q.side * (0.5 + 0.5 * q.weight) * (1 - 0.45 * smooth01((sec - q.t0 - 2) / 4)) : 0;
+    const k = smooth01((sec - (ph.t0 - LEAD)) / T);
+    out.sway = amp(prev) * (1 - k) + amp(ph) * k;
+    const env = sec < ph.t0 ? 0 : sec < ph.tp ? smooth01((sec - ph.t0) / (ph.tp - ph.t0))
+              : 1 - smooth01((sec - ph.tp) / Math.max(0.3, ph.t1 - ph.tp));
+    out.lean = env * ph.weight;
+    for (const q of [ph, plan[i + 1]]) {
+        if (!q) continue;
+        const d = sec - q.t0;
+        if (d > -LEAD && d < 0) out.lift = Math.max(out.lift, q.cue * smooth01((d + LEAD) / LEAD));
+        else if (d >= 0 && d < 0.5) out.lift = Math.max(out.lift, q.cue * (1 - smooth01(d / 0.5)));
+        if (d > 0.05 && d < 0.75) out.settle = Math.max(out.settle, q.cue * Math.sin(Math.PI * (d - 0.05) / 0.7));
+    }
+    const bpb = beatsPerBarNow();
+    const bar = Math.floor(beat / bpb + 1e-6) * bpb;
+    const dBar = sec - beatToSec(bar);
+    if (dBar >= 0 && dBar < 0.4 && sec >= ph.t0 && sec < ph.t1)
+        out.pulse = Math.sin(Math.PI * dBar / 0.4) * clamp01((ph.top - 0.5) * 2.5);
+    return out;
+}
+// 立ち脚（二重奏と同じ）: 足は肩幅に開き左足をやや前へ。腰が動いても足は床に固定し膝で吸収する
+const BODY_STANCE = { width: 1.5, leftZ: 0.045, rightZ: -0.025 };
+
 // 拍・現在の音・弓状態から腰と頭の回転の素信号（二重奏の tWaist/tHead 式そのまま、振幅も同一）を返す。
 // person ローカル空間: waistX>0 で前方（楽器側）へ lean、waistY はヨー、waistZ は横傾き。
 // この素信号はイベント境界で段差になる（accent の立ち上がり等）ため、そのままでは使わず、
@@ -1025,14 +1089,24 @@ function rawSwaySignals(entry, idx, g, beat, sa) {
         const remainSec = beatToSec(g.beat + g.dur) - beatToSec(beat);
         if (remainSec > 0 && remainSec < 0.6) release = smooth(1 - remainSec / 0.6);
     }
-    const waistX = (0.015 + 0.045 * energy + 0.014 * Math.sin(Math.PI * sa.progW) + 0.030 * accent
+    const oldWaistX = (0.015 + 0.045 * energy + 0.014 * Math.sin(Math.PI * sa.progW) + 0.030 * accent
         - 0.024 * breath - 0.075 * arch + 0.030 * pizzGroove - 0.012 * preBreath) * (1 - 0.35 * release);
+    // 二重奏の身体の動き: 骨盤の体重移動が先、腰が追従。立奏はフル、座奏は小さめ、チェロはさらに小さめ
+    const bm = bodyMotionAt(p, beat);
+    const standing = playPos === 'standing' && entry.kind !== 'cello';
+    const ampB = entry.kind === 'cello' ? 0.45 : standing ? 1 : 0.55;
+    const waistX = (0.35 * oldWaistX + 0.65 * (0.006 + 0.058 * bm.lean - 0.042 * bm.lift
+        - 0.055 * arch + 0.008 * bm.pulse) * ampB) * (1 - 0.35 * release);
+    const waistY = (0.050 * bm.sway * ampB + slide * 0.18) * (1 - 0.25 * release);
+    const waistZ = (-0.024 * bm.sway * ampB + 0.022 * bm.lift * ampB + pitchTilt + slide * 0.10) * (1 - 0.25 * release);
+    const crouch = 0.012 - 0.011 * bm.lift + 0.015 * bm.settle + 0.005 * bm.pulse - 0.006 * arch;
     return {
-        waistX,
-        waistY: slide * 0.55 * (1 - 0.25 * release),
-        waistZ: (slide * 0.70 + pitchTilt) * (1 - 0.25 * release),
-        headX: -0.045 * breath + 0.016 * accent - 0.055 * arch + 0.022 * pizzGroove - 0.020 * preBreath,
-        headZ: slide * 0.30 * (1 - 0.25 * release),
+        waistX, waistY, waistZ,
+        headX: -0.045 * breath + 0.016 * accent - 0.055 * arch + 0.022 * pizzGroove - 0.020 * preBreath + waistX * 0.22,
+        headZ: waistZ * 0.30 + slide * 0.05,
+        shiftX: 0.036 * bm.sway * ampB,
+        shiftY: standing ? -crouch : (0.004 * bm.lift - 0.005 * bm.settle) * ampB,
+        shiftZ: (0.006 * bm.lift - 0.016 * bm.lean + 0.008 * arch) * ampB,
         energy, breath, accent, arch
     };
 }
@@ -1043,7 +1117,7 @@ function rawSwaySignals(entry, idx, g, beat, sa) {
 // （sigma 0.085 秒、±3sigma 打ち切り、端は端値クランプ）を 2 パスかけ、Float32Array に持つ。
 // 実行時は拍→秒の線形補間で引くだけなので、拍の純粋関数のまま一時停止で完全凍結し、決定性も保たれる。
 const SWAY_DT = 0.02;
-const SWAY_KEYS = ['waistX', 'waistY', 'waistZ', 'headX', 'headZ'];
+const SWAY_KEYS = ['waistX', 'waistY', 'waistZ', 'headX', 'headZ', 'shiftX', 'shiftY', 'shiftZ'];
 let PART_SWAY = null; // パート別 {n, data: Float32Array(n*5)}
 // 中立姿勢での素信号（サンプラと検証用）。発音前（g 無し）は全信号 0。
 function rawSwayAt(entry, beat) {
@@ -1066,14 +1140,14 @@ function buildSwayTables() {
         const U0 = frogDirLocal(entry);
         entry._swayU0 = U0.clone().applyQuaternion(entry.person.quaternion).normalize();
         entry._swayC0 = localToStage(entry.person, entry.inst.contact.x, entry.inst.contact.y, entry.inst.contact.z);
-        const raw = new Float32Array(n * 5);
+        const raw = new Float32Array(n * SWAY_KEYS.length);
         for (let i = 0; i < n; i++) {
             const s = rawSwayAt(entry, secToBeat(i * SWAY_DT));
             if (!s) continue;
-            for (let k = 0; k < 5; k++) raw[i * 5 + k] = s[SWAY_KEYS[k]];
+            for (let k = 0; k < SWAY_KEYS.length; k++) raw[i * SWAY_KEYS.length + k] = s[SWAY_KEYS[k]];
         }
         const gaussPass = src => {
-            const out = new Float32Array(n * 5);
+            const out = new Float32Array(n * SWAY_KEYS.length);
             for (let i = 0; i < n; i++) {
                 for (let k = 0; k < 5; k++) {
                     let acc = 0;
@@ -1095,15 +1169,15 @@ function buildSwayTables() {
     PART_SWAY = byPart;
 }
 // 平滑済み信号を拍から引く（線形補間）
-const SWAY_LAG_SEC = [0, 0.06, 0.04, 0.12, 0.10]; // waistX, waistY, waistZ, headX, headZ
+const SWAY_LAG_SEC = [0.06, 0.10, 0.08, 0.14, 0.12, 0, 0, 0]; // 骨盤(shift)が先、腰・頭が追従
 function swaySigAt(partIdx, beat) {
     const tab = PART_SWAY[partIdx];
     const sec = beatToSec(beat);
     const sig = {};
-    for (let k = 0; k < 5; k++) {
+    for (let k = 0; k < SWAY_KEYS.length; k++) {
         const pos = Math.max(0, Math.min(tab.n - 1, (sec - SWAY_LAG_SEC[k]) / SWAY_DT));
         const i0 = Math.floor(pos), i1 = Math.min(tab.n - 1, i0 + 1), f = pos - i0;
-        const a = tab.data[i0 * 5 + k], b = tab.data[i1 * 5 + k];
+        const a = tab.data[i0 * SWAY_KEYS.length + k], b = tab.data[i1 * SWAY_KEYS.length + k];
         sig[SWAY_KEYS[k]] = a + (b - a) * f;
     }
     return sig;
@@ -1120,7 +1194,7 @@ function swayFor(entry, idx, g, beat, headYawOff = 0, headPitchAdd = 0) {
     const breath = envAt(PART_BREATH[p], beat, 0.9);
     const accent = envAt(PART_ACCENT[p], beat, 0.55);
     const arch = archEnvAt(p, beat);
-    return { Rq, headQ, angles: { waistX: sig.waistX, waistY: sig.waistY, waistZ: sig.waistZ, headX: sig.headX, headZ: sig.headZ, energy, breath, accent, arch } };
+    return { Rq, headQ, shift: new THREE.Vector3(sig.shiftX, sig.shiftY, sig.shiftZ), angles: { waistX: sig.waistX, waistY: sig.waistY, waistZ: sig.waistZ, headX: sig.headX, headZ: sig.headZ, shiftX: sig.shiftX, shiftY: sig.shiftY, shiftZ: sig.shiftZ, energy, breath, accent, arch } };
 }
 
 // ===== マネキン生成（シリーズ共通） =====
@@ -1635,9 +1709,9 @@ const IDENTITY_Q = new THREE.Quaternion();
 // 上半身（胴・首・頭・肩アンカー）を腰ピボット (0, legH, 0) まわりに Rq だけ傾け、
 // 頭の回転 headQ と合わせて楽器も追従させる。脚・足先は一切動かさない。
 // Rq・headQ は person ローカル空間のクォータニオン（中立は IDENTITY_Q）。
-function refreshUpperBody(entry, Rq, headQ, faceQ) {
+function refreshUpperBody(entry, Rq, headQ, faceQ, shift) {
     const person = entry.person, inst = entry.inst, u = person.userData;
-    const pivot = new THREE.Vector3(0, u.legH, 0);
+    const pivot = new THREE.Vector3(0, u.legH, 0).add(shift || new THREE.Vector3());
     const moveObj = obj => {
         obj.position.copy(pivot).add(obj.userData.basePos.clone().sub(pivot).applyQuaternion(Rq));
     };
@@ -2564,6 +2638,12 @@ function buildQuartet() {
 
 
 // ===== ポーズ =====
+function applyBodyShiftToLegs(entry, shift) {
+    entry.person.legs.forEach(leg => {
+        if (!leg.userData.basePos) leg.userData.basePos = leg.position.clone();
+        leg.position.copy(leg.userData.basePos).add(shift || new THREE.Vector3());
+    });
+}
 function poseLegsSeated(entry) {
     const person = entry.person, p = person.position;
     for (let f = 0; f < 2; f++) {
@@ -2575,7 +2655,7 @@ function poseLegsSeated(entry) {
         // 足先目標が脚の届く範囲を超える身長では、水平方向だけを縮めて床接地を保つ
         // (従来チェロのみで、120cmのVn/Vaは足先が2〜3cm浮いていた)。
         const footLift = 0.01;
-        const hip0 = person.legs[f].position;
+        const hip0 = person.legs[f].userData.basePos || person.legs[f].position;
         const dx = lx - hip0.x, dz = lz - hip0.z;
         const horiz = Math.hypot(dx, dz);
         const maxHoriz = Math.sqrt(Math.max(0.01, Math.pow(person.userData.legH * 0.995, 2) - Math.pow(CHAIR_H - footLift, 2)));
@@ -2586,7 +2666,7 @@ function poseLegsSeated(entry) {
         // 2026-11-23 内股修正: バイオリン／ビオラはポールを「股関節→足先の水平方向」に置き、
         // 膝が太もも・脛と同じ垂直面に乗るようにする。真っ直ぐ前 (0,0,1) ポールでは膝が
         // 股関節→足先の直線より 1.7〜3.2cm 内側に入り内股に見えた（身長140〜200cmで実測）。
-        const hipL = person.legs[f].position;
+        const hipL = person.legs[f].userData.basePos || person.legs[f].position;
         const pole = entry.kind === 'cello' ? poleDir(person, side * (entry.inst.kneePoleX ?? 0.55), 0.30, 1.0) : poleDir(person, lx - hipL.x, 0, lz - hipL.z);
         poseLimb(person, person.legs[f], S, t, pole);
         // 脛ボックス下端の最下点が床 (y=0) に一致するよう目標高さを反復補正する
@@ -2612,10 +2692,13 @@ function poseLegsStanding(entry) {
     const person = entry.person, p = person.position;
     for (let f = 0; f < 2; f++) {
         const side = f === 0 ? -1 : 1;
-        const hipL = person.legs[f].position;
+        const hipL = person.legs[f].userData.basePos || person.legs[f].position;
         const out = STANCE_OUT[entry.kind] ?? 0;
         const fwd = STANCE_FWD[entry.kind] ?? 0;
-        const t = localToStage(person, hipL.x + side * out, -p.y, fwd);
+        // 二重奏の立ち脚: 足は肩幅に開き左足をやや前へ固定し、腰の体重移動は膝で吸収する
+        const footX = entry.kind === 'cello' ? hipL.x + side * out : hipL.x * BODY_STANCE.width;
+        const footZ = entry.kind === 'cello' ? fwd : (side > 0 ? BODY_STANCE.leftZ : BODY_STANCE.rightZ);
+        const t = localToStage(person, footX, -p.y, footZ);
         const S = hipPos(person, f);
         const pole = poleDir(person, side * (entry.kind === 'cello' ? 0.25 : 0), 0, 1);
         poseLimb(person, person.legs[f], S, t, pole);
@@ -3140,7 +3223,6 @@ function cueHeadQ(cueOff) {
 function posePlayer(entry, beat, active, cue, pi) {
     const person = entry.person;
     updateScorePage(entry, beatToSec(beat));
-    if (playPos === 'seated' || entry.kind === 'cello') poseLegsSeated(entry); else poseLegsStanding(entry);
     if (!active) {
         // 待機中は演奏の揺れ・目線・弓・ピッツを一切出さず、呼吸だけ（約4秒周期・数mm相当）。
         // 開始キュー中だけ cue の頭向きを重ねる。
@@ -3149,12 +3231,14 @@ function posePlayer(entry, beat, active, cue, pi) {
         const idleQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.007 * br, 0, 0.004 * Math.sin(bt * Math.PI * 2 / 5.1 + ph)));
         const idleHeadQ = idleQ.clone().multiply(cueHeadQ(cue ? cue[pi] : null));
         entry.cameraGaze = cue && cue[pi] ? { yaw: cue[pi].yaw, pitch: cue[pi].pitch } : { yaw: 0, pitch: 0 };
+        applyBodyShiftToLegs(entry, null);
+        if (playPos === 'seated' || entry.kind === 'cello') poseLegsSeated(entry); else poseLegsStanding(entry);
         refreshUpperBody(entry, idleQ, idleHeadQ, idleHeadQ);
         entry.lastSway = null; entry.inst.pizzPull = 0; entry.inst.idleBreath = br;
         poseArmsRest(entry); return;
     }
     const { g, idx } = groupAt(entry.partIdx, beat);
-    if (!g) { entry.cameraGaze = cue && cue[pi] ? { yaw: cue[pi].yaw, pitch: cue[pi].pitch } : { yaw: 0, pitch: 0 }; refreshUpperBody(entry, IDENTITY_Q, IDENTITY_Q, cueHeadQ(cue ? cue[pi] : null)); entry.lastSway = null; poseArmsRest(entry); return; }
+    if (!g) { entry.cameraGaze = cue && cue[pi] ? { yaw: cue[pi].yaw, pitch: cue[pi].pitch } : { yaw: 0, pitch: 0 }; applyBodyShiftToLegs(entry, null); if (playPos === 'seated' || entry.kind === 'cello') poseLegsSeated(entry); else poseLegsStanding(entry); refreshUpperBody(entry, IDENTITY_Q, IDENTITY_Q, cueHeadQ(cue ? cue[pi] : null)); entry.lastSway = null; poseArmsRest(entry); return; }
     const inst = entry.inst;
     const isCello = entry.kind === 'cello';
     // 体の揺れ: 平滑済みテーブル（拍の純粋関数）から腰・頭の回転を決めて上半身へ適用する。
@@ -3183,9 +3267,11 @@ function posePlayer(entry, beat, active, cue, pi) {
             const qL = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.10 * turnW, 0, 0));
             sway.Rq.premultiply(qL); sway.headQ.premultiply(qL); face.headQ.premultiply(qL);
         }
-        if (END_FADE > 0) { sway.Rq.slerp(IDENTITY_Q, END_FADE); sway.headQ.slerp(IDENTITY_Q, END_FADE); face.headQ.slerp(IDENTITY_Q, END_FADE); }
+        if (END_FADE > 0) { sway.Rq.slerp(IDENTITY_Q, END_FADE); sway.headQ.slerp(IDENTITY_Q, END_FADE); face.headQ.slerp(IDENTITY_Q, END_FADE); sway.shift.multiplyScalar(1 - END_FADE); }
         entry.cameraGaze = { yaw: yawOff, pitch: pitchAdd };
-        refreshUpperBody(entry, sway.Rq, sway.headQ, face.headQ);
+        applyBodyShiftToLegs(entry, sway.shift);
+        if (playPos === 'seated' || entry.kind === 'cello') poseLegsSeated(entry); else poseLegsStanding(entry);
+        refreshUpperBody(entry, sway.Rq, sway.headQ, face.headQ, sway.shift);
         // 修正34（2026-11-24 ユーザー指摘「めくる時、弓を持ってる方の腕が若干変」）:
         // 修正30の右肩打ち消しには評価順のバグがあった: a0.position.copy(piv).add(a0.position.clone()...)
         // では clone が copy 後の値（ピボットそのもの）を拾うため、右肩アンカーが腰ピボットへ飛び、
@@ -3652,6 +3738,7 @@ function buildSongData(key) {
     });
     PART_LH = PART_GROUPS.map((notes, p) => buildLH(notes, ['violin', 'violin', 'viola', 'cello'][p]));
     computeSwayEvents();
+    PART_BODY = PART_GROUPS.map((_, p) => buildBodyPlan(p));
     persons.forEach(en => { en._smooth = null; });
     SCHED_COUNTS = PART_EVENTS.map(() => 0);
     PLUCK_COUNT = 0;
