@@ -3229,7 +3229,9 @@ function slideAt(entry, idx, beat, contactStage, uStage) {
         flex = st.dir * (1 - smooth(ageSec / 0.06)) * 0.7;
     // 弓圧・bite・接弦点 (統一仕様・二重奏の式を全楽器に適用):
     // press = 0.08 + 0.72*dyn + 0.30*bite + 元弓の自重 0.10*(0.5-tip)、
-    // lane は指板寄り +28mm 〜 駒寄り -15mm。チェロだけ圧上限1.25を楽器係数として残す。
+    // lane はバイオリン/ビオラが指板寄り +8mm 〜 駒寄り -15mm（二重奏の修正と同じ。
+    // +28mmだと弱い所で指板端まで届いてしまうため）。チェロは駒〜指板の間隔が
+    // 大きいので従来の +28mm 〜 -15mm のまま。チェロだけ圧上限1.25を楽器係数として残す。
     const dyn = g.dyn ?? st.dyn ?? 0.55;
     const ageNoteSec = Math.max(0, sec - beatToSec(g.beat));
     const ndSec = spanSec(g.beat, g.dur);
@@ -3247,7 +3249,9 @@ function slideAt(entry, idx, beat, contactStage, uStage) {
     let press = 0.08 + 0.72 * dyn + 0.30 * bite + 0.10 * (0.5 - tip);
     if (ndSec >= 1.2) press += 0.22 * (Math.sin(Math.PI * phase) - 0.5);
     press = Math.max(0.05, Math.min(entry.kind === 'cello' ? 1.25 : 1.0, press));
-    const lane = 0.028 - 0.043 * clamp01((dyn - 0.15) / 0.75);
+    const lane = entry.kind === 'cello'
+        ? 0.028 - 0.043 * clamp01((dyn - 0.15) / 0.75)
+        : 0.008 - 0.023 * clamp01((dyn - 0.15) / 0.75);
     // トレモロ: 音の区間内を約0.09秒周期の微小ストロークに分割する
     if (sounding && g.art === 1) {
         const tIn = sec - beatToSec(g.beat);
