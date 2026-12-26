@@ -228,6 +228,12 @@
                 配布：<a href="https://polyfork.dev/asset/violin-515f9c" target="_blank" rel="noopener">polyfork.dev/asset/violin-515f9c</a> ／ <a href="https://polyfork.dev/asset/cello-64a951" target="_blank" rel="noopener">polyfork.dev/asset/cello-64a951</a><br>
                 ライセンス：商用利用可・クレジット不要（メッシュファイルは <a href="https://creativecommons.org/licenses/by/4.0/deed.ja" target="_blank" rel="noopener">CC BY 4.0</a>）。本シミュレーターでは配置・スケールを調整して使用し、ビオラはバイオリンモデルを拡大して流用しています。
             </div>
+            <div class="credit-item">
+                <strong>🎻 弓3Dモデル</strong><br>
+                「String Bow」— Polyfork / Symphony Stagecraft kit<br>
+                配布：<a href="https://polyfork.dev/asset/string-bow-6ae03c" target="_blank" rel="noopener">polyfork.dev/asset/string-bow-6ae03c</a><br>
+                ライセンス：商用利用可・クレジット不要。本シミュレーターでは配置・向き・楽器ごとの長さを調整して使用しています。
+            </div>
             <p class="app-description">収録曲の演奏データは、以下の楽譜（MuseScore）をもとに作成しました。各楽譜のライセンスに従い、出典を表示します。</p>
             <div class="credit-item">
                 <strong>アイネ・クライネ・ナハトムジーク 第1楽章</strong><br>
@@ -537,6 +543,40 @@ function isBarHead(beat, bpb) {
 // 音高・和音数から推定してなだらかに平滑化する。
 function assignDynamics(notes, kind) {
     const bpb = beatsPerBarNow();
+    // 統一仕様: 楽譜の強弱記号 (dynEvents) がある曲はそれを優先し、無い曲は
+    // 下の推定式を使う (二重奏と同じ規則・同じレベル表・sf/fp/クレッシェンド等の扱い)。
+    // 行進曲のデータには dynEvents が無く velocity も全て80のため、推定式側になる。
+    const dynEvents = ((DATA && DATA.dynEvents) || []).slice().sort((a, b) => a[0] - b[0]);
+    if (dynEvents.length) {
+        const DYN_LEVEL = [0.18, 0.32, 0.45, 0.58, 0.75, 0.90]; // pp p mp mf f ff
+        let level = 0.55, ramp = null, ei = 0;
+        const levelAt = beat => {
+            if (!ramp) return level;
+            const q = Math.max(0, Math.min(1, (beat - ramp.start) / (ramp.end - ramp.start)));
+            return ramp.from + (ramp.to - ramp.from) * q;
+        };
+        const accentAt = new Map();
+        for (const [beat, code] of dynEvents) {
+            if (code === 6) accentAt.set(beat, Math.max(accentAt.get(beat) || 0, 0.38)); // sf
+            else if (code === 7) accentAt.set(beat, Math.max(accentAt.get(beat) || 0, 0.45)); // fp
+        }
+        for (const n of notes) {
+            while (ei < dynEvents.length && dynEvents[ei][0] <= n.beat + 1e-6) {
+                const [beat, code] = dynEvents[ei++];
+                const cur = levelAt(beat);
+                if (code <= 5) { level = DYN_LEVEL[code]; ramp = null; }
+                else if (code === 7) { level = 0.35; ramp = null; }
+                else if (code === 8) ramp = { from: cur, to: Math.min(0.95, cur + 0.28), start: beat, end: beat + 10 };
+                else if (code === 9) ramp = { from: cur, to: Math.max(0.12, cur - 0.28), start: beat, end: beat + 10 };
+                else if (code === 10) ramp = { from: cur, to: Math.min(0.95, cur + 0.20), start: beat, end: beat + 6 };
+                else if (code === 11) ramp = { from: cur, to: Math.max(0.12, cur - 0.20), start: beat, end: beat + 6 };
+                else if (code === 12) { level = cur; ramp = null; }
+            }
+            n.dyn = levelAt(n.beat);
+            n.accent = accentAt.get(n.beat) || 0;
+        }
+        return;
+    }
     const vels = notes.map(n => n.vel || 80);
     const vMin = Math.min(...vels), vMax = Math.max(...vels);
     const bounds = [];
@@ -673,8 +713,13 @@ function buildStrokes(notes, kind) {
         st.fastness = st.art !== 0 ? 0
             : Math.max(0, Math.min(1, (0.45 - avgStepSec) / 0.30)) * fastScale;
         let w, cap;
+        // 実寸の弓の毛の使える範囲に合わせ、旧棒弓の範囲に対する割合を保って弓幅を換算する
+        // （vn 0.42→0.50m / va 0.43→0.49m）。チェロは持ち手オフセット（胴ローカル
+        // x -0.22）の分だけ握り原点が接触点から遠ざかるため、弓幅は旧来の0.38mのまま
+        // 窓をフロッグ寄りへ移し、毛の先端（握りから約0.629m）を越えないようにする
+        const bowWScale = isCello ? 1 : kind === 'viola' ? 0.49 / 0.43 : 0.50 / 0.42;
         if (isCello) {
-            // チェロ専用の幅モデル（従来通り。弓長0.70mに見合うレートとキャップ）
+            // チェロ専用の幅モデル（弓長0.72mに見合うレートとキャップ）
             w = (0.040 + 0.44 * st.durSec) * mult;
             cap = 0.39;
             if (st.long) { w *= 1.20; cap = 0.43; }
@@ -686,20 +731,21 @@ function buildStrokes(notes, kind) {
             else if (phraseStart && density <= 2.0) { w *= 1.35; cap = 0.40; }
             if (kind === 'viola') w *= 0.94; // 重い弓は少し控えめに使う
         }
+        w *= bowWScale; cap *= bowWScale;
         // 強弱: 強い所ほど弓を大きく使い、弱い所ほど小さく
         w *= 0.45 + 1.00 * st.dyn + st.accent * 0.25;
         // 表現の誇張: 速い所も弓の往復が目で追える幅を保ち、長い音はさらに大きく
         if (st.fastness > 0) w *= 1 + 0.22 * st.fastness;
         if (st.long) w *= 1.15;
         st.wantWidth = Math.min(cap * (0.88 + 0.25 * st.dyn),
-            Math.max(st.fastness > 0.5 ? 0.12 : 0.09, w));
+            Math.max((st.fastness > 0.5 ? 0.12 : 0.09) * bowWScale, w));
         const near = [notes[st.startIdx - 1], notes[st.endIdx + 1]]
             .some(x => x && spanSec(x.beat, x.dur) <= 0.22);
         st.artName = st.art === 2 ? 'pizzicato'
             : st.art === 1 ? 'tremolo'
             : (st.nSteps === 1 && avgStepSec <= 0.22 && near && st.dyn < 0.68 && st.chord === 1) ? 'spiccato'
             : (st.long || st.nSteps >= 2 || avgStepSec >= 0.8) ? 'legato' : 'detache';
-        if (st.artName === 'spiccato') st.wantWidth = Math.max(0.085, st.wantWidth * 0.8);
+        if (st.artName === 'spiccato') st.wantWidth = Math.max(0.085 * bowWScale, st.wantWidth * 0.8);
         if (st.art === 2) st.wantWidth = 0;
         // 装飾音のような極端に短い音では、弓幅を時間に見合う範囲に抑える（カクつき防止）
         else st.wantWidth = Math.min(st.wantWidth, Math.max(0.04, st.durSec * 1.05));
@@ -715,11 +761,14 @@ function buildStrokes(notes, kind) {
         st.strong = strong;
     });
     // --- DP弓順計画 ---
-    // 弓位置 slide は基準距離（vn/va 0.29m・vc 0.21m）からのずれ。
+    // 弓位置 slide は基準距離（vn/va 0.31m・vc 0.17m）からのずれ。
+    // 実寸の弓の毛の範囲: vn dist 0.06〜0.56 / va 0.06〜0.55。
+    // チェロは slide ±0.19 に基準0.17と持ち手オフセット0.22を足した
+    // 握り原点→接触点 0.20〜0.58m が実効範囲（毛は握りから約0〜0.629m）。
     // 状態は「ストローク終了時の位置(1cm刻み)×向き」。遷移は
     // 連続（前位置から反対向き）/弾き足し/リテイク/休符での置き直し。
-    const POS_MIN = isCello ? -0.19 : kind === 'viola' ? -0.20 : -0.21;
-    const POS_MAX = isCello ? 0.19 : kind === 'viola' ? 0.23 : 0.21;
+    const POS_MIN = isCello ? -0.19 : -0.25;
+    const POS_MAX = isCello ? 0.19 : kind === 'viola' ? 0.24 : 0.25;
     const BIN = 0.01;
     const NB = Math.round((POS_MAX - POS_MIN) / BIN) + 1;
     const binPos = b => POS_MIN + b * BIN;
@@ -917,7 +966,7 @@ function lhAt(partIdx, idx, beat) {
 }
 
 // ===== 体の動き（二重奏シミュレーターの音楽連動モーションを決定的関数化） =====
-// 二重奏はフレーム状態の指数平滑・減衰で breath/accent を持つが、eine は一時停止で完全に
+// 二重奏はフレーム状態の指数平滑・減衰で breath/accent を持つが、四重奏は一時停止で完全に
 // 凍結しなければならないので、イベント列からの指数減衰エンベロープとして拍の関数にする。
 let PART_MID = [], PART_BREATH = [], PART_ACCENT = [], PART_ARCH = [], PART_TILT = [];
 function computeSwayEvents() {
@@ -1057,6 +1106,37 @@ function bodyMotionAt(partIdx, beat) {
 // 立ち脚（二重奏と同じ）: 足は肩幅に開き左足をやや前へ。腰が動いても足は床に固定し膝で吸収する
 const BODY_STANCE = { width: 1.5, leftZ: 0.045, rightZ: -0.025 };
 
+// 統一仕様 (二重奏と共通): 体重移動の振幅倍率。姿勢係数 (立奏0.48/座奏0.55/チェロ0.45) は
+// 楽器・姿勢の係数として残し、その上に BODY_AMP を掛ける (立奏0.72倍・座奏0.825倍・チェロ0.675倍)。
+// 立奏は3人が同時に動くと動きがうるさく見えるため、1人あたりは二重奏より控えめに落とした
+// (骨盤shift最大3cm前後・腰回旋最大3°前後が目安。座奏・チェロは従来通り)。
+const BODY_AMP = 1.5;
+// 音の頭で体ごと食い込む量 (二重奏 bodyHitAt の移植): 小節頭・拍頭の強い音、長い音、
+// アクセントだけに反応し、0.12秒前から予備動作が入って発音直後に最大、約0.5秒で抜ける。
+// 拍の決定的関数なので平滑化テーブルに信号として載せられ、一時停止で凍結する。
+// バイオリン・ビオラ・チェロ全パートに同じ選別・同じ係数で適用する (姿勢係数だけ分ける)。
+function bodyHitAt(partIdx, beat) {
+    const notes = PART_GROUPS[partIdx] || [];
+    const sec = beatToSec(beat), bpb = beatsPerBarNow();
+    let lo = 0, hi = notes.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (notes[m].beat < beat - 2) lo = m + 1; else hi = m; }
+    let hit = 0;
+    for (let i = lo; i < notes.length; i++) {
+        const n = notes[i];
+        const d = sec - beatToSec(n.beat);
+        if (d < -0.12) break;
+        if (d > 0.5) continue;
+        const onBar = Math.abs(n.beat / bpb - Math.round(n.beat / bpb)) < 0.005;
+        const onBeat = Math.abs(n.beat - Math.round(n.beat)) < 0.01;
+        const long = spanSec(n.beat, n.dur) >= 0.9;
+        let k = (onBar ? 0.75 : onBeat ? 0.35 : 0) + (long ? 0.3 : 0);
+        if (!k && !n.accent) continue;
+        k = Math.min(1.3, k * (0.45 + (n.dyn ?? 0.55)) + 1.2 * (n.accent || 0));
+        const e = d < 0.07 ? smooth01((d + 0.12) / 0.19) : 1 - smooth01((d - 0.07) / 0.43);
+        hit = Math.max(hit, k * e);
+    }
+    return hit;
+}
 // 拍・現在の音・弓状態から腰と頭の回転の素信号（二重奏の tWaist/tHead 式そのまま、振幅も同一）を返す。
 // person ローカル空間: waistX>0 で前方（楽器側）へ lean、waistY はヨー、waistZ は横傾き。
 // この素信号はイベント境界で段差になる（accent の立ち上がり等）ため、そのままでは使わず、
@@ -1071,7 +1151,11 @@ function rawSwaySignals(entry, idx, g, beat, sa) {
     // 大きくなり、静止ネックとの頭クリアランス（修正19で +0.011 @200cm）を食い潰す
     // （slide ±0.19 では実測 -0.023）。揺れへの入力だけ従来の到達範囲 ±0.12 に抑えて
     // 体の揺れの大きさを従来通りに保つ。弓腕自体の slide は幅モデルの通り広く動く。
-    const slide = entry.kind === 'cello' ? Math.max(-0.12, Math.min(0.12, sa.slide)) : sa.slide;
+    // 統一仕様の弓連動入力 draw: 実際の弓位置 slide を ±0.25m でクランプする。
+    // チェロだけは静止ネックとの頭クリアランスを守るため入力を ±0.12m に抑える
+    // (楽器係数。弓腕自体の slide は幅モデルの通り広く動く)。
+    const draw = entry.kind === 'cello' ? Math.max(-0.12, Math.min(0.12, sa.slide))
+        : Math.max(-0.25, Math.min(0.25, sa.slide));
     const pitchTilt = tiltAt(p, idx, beat);
     const pizzGroove = g.art === 2 ? Math.exp(-Math.max(0, beatToSec(beat) - beatToSec(g.beat)) / 0.22) : 0;
     // フレーズ頭の予備動作: 次の呼吸イベントの0.45秒前から小さく息を吸う
@@ -1094,31 +1178,50 @@ function rawSwaySignals(entry, idx, g, beat, sa) {
     // 二重奏の身体の動き: 骨盤の体重移動が先、腰が追従。立奏はフル、座奏は小さめ、チェロはさらに小さめ
     const bm = bodyMotionAt(p, beat);
     const standing = playPos === 'standing' && entry.kind !== 'cello';
-    const ampB = entry.kind === 'cello' ? 0.45 : standing ? 1 : 0.55;
-    const waistX = (0.35 * oldWaistX + 0.65 * (0.006 + 0.058 * bm.lean - 0.042 * bm.lift
-        - 0.055 * arch + 0.008 * bm.pulse) * ampB) * (1 - 0.35 * release);
-    const waistY = (0.050 * bm.sway * ampB + slide * 0.18) * (1 - 0.25 * release);
-    const waistZ = (-0.024 * bm.sway * ampB + 0.022 * bm.lift * ampB + pitchTilt + slide * 0.10) * (1 - 0.25 * release);
-    const crouch = 0.012 - 0.011 * bm.lift + 0.015 * bm.settle + 0.005 * bm.pulse - 0.006 * arch;
+    const ampB = entry.kind === 'cello' ? 0.45 : standing ? 0.48 : 0.55;
+    // 立奏だけ、ampB に掛かっていない bodyHit の頭うなずきと crouch の上下動も
+    // ampB と同じ比率 (0.48/0.70) で落とす。座奏・チェロは従来通り (係数1)。
+    const standK = standing ? ampB / 0.70 : 1;
+    // bodyHit と弱め弓連動 (二重奏と共通の係数。速い刻みでは減衰、ピチカート除外、
+    // 長い全弓は二段構えで別に付いていく)。姿勢係数 ampB は楽器・姿勢の係数として掛ける。
+    const hit = bodyHitAt(p, beat);
+    const bowFast = sa.fastness || 0;
+    const bowLong = g.art === 2 ? 0 : clamp01((((sa.stroke && sa.stroke.durSec) || 0) - 0.5) / 1.0) * (1 - bowFast);
+    const bowBodyK = (g.art === 2 ? 0 : 1) * (1 - 0.75 * bowFast) * ampB;
+    const waistX = (0.35 * oldWaistX + 0.65 * (0.006 + BODY_AMP * (0.058 * bm.lean - 0.042 * bm.lift
+        + 0.008 * bm.pulse) - 0.055 * arch) * ampB) * (1 - 0.35 * release)
+        + 0.038 * hit * ampB;
+    const waistY = (BODY_AMP * 0.050 * bm.sway * ampB
+        + 0.11 * draw * bowBodyK + draw * 0.14 * bowLong * ampB) * (1 - 0.25 * release);
+    const waistZ = (BODY_AMP * (-0.024 * bm.sway + 0.022 * bm.lift) * ampB + pitchTilt
+        - 0.05 * draw * bowBodyK + draw * 0.08 * bowLong * ampB) * (1 - 0.25 * release);
+    const crouch = 0.012 + (BODY_AMP * (-0.011 * bm.lift + 0.015 * bm.settle + 0.005 * bm.pulse) - 0.006 * arch) * standK;
     return {
         waistX, waistY, waistZ,
-        headX: -0.045 * breath + 0.016 * accent - 0.055 * arch + 0.022 * pizzGroove - 0.020 * preBreath + waistX * 0.22,
-        headZ: waistZ * 0.30 + slide * 0.05,
-        shiftX: 0.036 * bm.sway * ampB,
-        shiftY: standing ? -crouch : (0.004 * bm.lift - 0.005 * bm.settle) * ampB,
-        shiftZ: (0.006 * bm.lift - 0.016 * bm.lean + 0.008 * arch) * ampB,
-        energy, breath, accent, arch
+        // headFollow 相当: 頭は腰の動きに 0.22/0.30/0.30 で遅れて付いていく
+        // (遅れ自体は平滑化テーブルの SWAY_LAG_SEC で作る)。頭への slide 直接連動は外した。
+        headX: -0.045 * breath + 0.016 * accent - 0.055 * arch + 0.022 * pizzGroove - 0.020 * preBreath
+            + waistX * 0.22 + 0.014 * hit * standK,
+        headY: waistY * 0.30,
+        headZ: waistZ * 0.30,
+        shiftX: BODY_AMP * 0.036 * bm.sway * ampB + 0.04 * draw * bowBodyK,
+        shiftY: (standing ? -crouch : BODY_AMP * (0.004 * bm.lift - 0.005 * bm.settle) * ampB)
+            - 0.013 * hit * ampB,
+        shiftZ: (BODY_AMP * (0.006 * bm.lift - 0.016 * bm.lean) + 0.008 * arch) * ampB,
+        // scrollLag は平滑化後に腰の角速度から作る (ここは 0 で置く)
+        lagX: 0, lagY: 0, lagZ: 0,
+        energy, breath, accent, arch, bodyHit: hit
     };
 }
 
 // ===== 揺れ信号の事前平滑化テーブル（二重奏のフレーム平滑の決定的置き換え） =====
-// 二重奏は全信号をフレーム状態の lerp（〜0.88^dt）で滑らかにするが、eine はフレーム状態を持てない。
+// 二重奏は全信号をフレーム状態の lerp（〜0.88^dt）で滑らかにするが、四重奏はフレーム状態を持てない。
 // 代わりに init 時、全曲を 0.02 秒刻みでサンプルした素信号へゼロ位相ガウス平滑
 // （sigma 0.085 秒、±3sigma 打ち切り、端は端値クランプ）を 2 パスかけ、Float32Array に持つ。
 // 実行時は拍→秒の線形補間で引くだけなので、拍の純粋関数のまま一時停止で完全凍結し、決定性も保たれる。
 const SWAY_DT = 0.02;
-const SWAY_KEYS = ['waistX', 'waistY', 'waistZ', 'headX', 'headZ', 'shiftX', 'shiftY', 'shiftZ'];
-let PART_SWAY = null; // パート別 {n, data: Float32Array(n*5)}
+const SWAY_KEYS = ['waistX', 'waistY', 'waistZ', 'headX', 'headY', 'headZ', 'shiftX', 'shiftY', 'shiftZ', 'lagX', 'lagY', 'lagZ'];
+let PART_SWAY = null; // パート別 {n, data: Float32Array(n*SWAY_KEYS.length)}
 // 中立姿勢での素信号（サンプラと検証用）。発音前（g 無し）は全信号 0。
 function rawSwayAt(entry, beat) {
     const { g, idx } = groupAt(entry.partIdx, beat);
@@ -1147,15 +1250,17 @@ function buildSwayTables() {
             for (let k = 0; k < SWAY_KEYS.length; k++) raw[i * SWAY_KEYS.length + k] = s[SWAY_KEYS[k]];
         }
         const gaussPass = src => {
+            // 統一試作で修正: 旧版は信号が8個あるのに stride 5 で処理しており、
+            // shift 系信号が正しく平滑化されていなかった。全信号を同じ stride で処理する。
             const out = new Float32Array(n * SWAY_KEYS.length);
             for (let i = 0; i < n; i++) {
-                for (let k = 0; k < 5; k++) {
+                for (let k = 0; k < SWAY_KEYS.length; k++) {
                     let acc = 0;
                     for (let j = -half; j <= half; j++) {
                         const ii = Math.max(0, Math.min(n - 1, i + j));
-                        acc += kern[j + half] * src[ii * 5 + k];
+                        acc += kern[j + half] * src[ii * SWAY_KEYS.length + k];
                     }
-                    out[i * 5 + k] = acc / kSum;
+                    out[i * SWAY_KEYS.length + k] = acc / kSum;
                 }
             }
             return out;
@@ -1164,12 +1269,34 @@ function buildSwayTables() {
         // 1 パスではピーク勾配が素信号の ~0.42 倍までしか落ちず、滑らかさの要件（<0.40 倍）を満たせないため。
         // 合成もゼロ位相ガウス（実効 sigma = 0.085 * sqrt(2) ≒ 0.120 秒）になる。
         const data = gaussPass(gaussPass(raw));
+        // scrollLag (楽器の慣性遅れ、二重奏と共通): 腰の角速度の逆向きに最大 ±0.035rad。
+        // バイオリン・ビオラだけに入れ、チェロ (ピン固定) には入れない。
+        // 平滑済み腰信号の中心差分から決定的に作り、lag 信号自体も1パス平滑化する。
+        if (entry.kind !== 'cello') {
+            const K = SWAY_KEYS.length;
+            for (let axis = 0; axis < 3; axis++) {
+                const lagRaw = new Float32Array(n);
+                for (let i = 0; i < n; i++) {
+                    const i0 = Math.max(0, i - 1), i1 = Math.min(n - 1, i + 1);
+                    const vel = (data[i1 * K + axis] - data[i0 * K + axis]) / ((i1 - i0) * SWAY_DT);
+                    lagRaw[i] = Math.max(-0.035, Math.min(0.035, -vel * 0.10));
+                }
+                for (let i = 0; i < n; i++) {
+                    let acc = 0;
+                    for (let j = -half; j <= half; j++) {
+                        const ii = Math.max(0, Math.min(n - 1, i + j));
+                        acc += kern[j + half] * lagRaw[ii];
+                    }
+                    data[i * K + 9 + axis] = acc / kSum;
+                }
+            }
+        }
         byPart[entry.partIdx] = { n, data };
     }
     PART_SWAY = byPart;
 }
 // 平滑済み信号を拍から引く（線形補間）
-const SWAY_LAG_SEC = [0.06, 0.10, 0.08, 0.14, 0.12, 0, 0, 0]; // 骨盤(shift)が先、腰・頭が追従
+const SWAY_LAG_SEC = [0.06, 0.10, 0.08, 0.14, 0.12, 0.12, 0, 0, 0, 0, 0, 0]; // 骨盤(shift)が先、腰・頭が追従
 function swaySigAt(partIdx, beat) {
     const tab = PART_SWAY[partIdx];
     const sec = beatToSec(beat);
@@ -1188,13 +1315,14 @@ function swayFor(entry, idx, g, beat, headYawOff = 0, headPitchAdd = 0) {
     const p = entry.partIdx;
     const sig = swaySigAt(p, beat);
     const Rq = new THREE.Quaternion().setFromEuler(new THREE.Euler(sig.waistX, sig.waistY, sig.waistZ));
-    const headQ = Rq.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(sig.headX + headPitchAdd, headYawOff, sig.headZ)));
+    const headQ = Rq.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(sig.headX + headPitchAdd, headYawOff + sig.headY, sig.headZ)));
+    const lagQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(sig.lagX, sig.lagY, sig.lagZ));
     // angles は検証用の記録（エンベロープ診断値は従来どおり拍から直接計算する）
     const energy = energyAt(p, beat);
     const breath = envAt(PART_BREATH[p], beat, 0.9);
     const accent = envAt(PART_ACCENT[p], beat, 0.55);
     const arch = archEnvAt(p, beat);
-    return { Rq, headQ, shift: new THREE.Vector3(sig.shiftX, sig.shiftY, sig.shiftZ), angles: { waistX: sig.waistX, waistY: sig.waistY, waistZ: sig.waistZ, headX: sig.headX, headZ: sig.headZ, shiftX: sig.shiftX, shiftY: sig.shiftY, shiftZ: sig.shiftZ, energy, breath, accent, arch } };
+    return { Rq, headQ, lagQ, shift: new THREE.Vector3(sig.shiftX, sig.shiftY, sig.shiftZ), angles: { waistX: sig.waistX, waistY: sig.waistY, waistZ: sig.waistZ, headX: sig.headX, headY: sig.headY, headZ: sig.headZ, shiftX: sig.shiftX, shiftY: sig.shiftY, shiftZ: sig.shiftZ, lagX: sig.lagX, lagY: sig.lagY, lagZ: sig.lagZ, energy, breath, accent, arch } };
 }
 
 // ===== マネキン生成（シリーズ共通） =====
@@ -1356,12 +1484,66 @@ function box(w, h, d, mat, x, y, z) {
 function cylBetween(r, len, mat) {
     return new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 10), mat);
 }
-// 弓（二重奏シミュレーターと同一の作り: 細い角材1本）。原点がフロッグ（持ち手側の端）、軸はローカル-Z（先端方向）。
-const MAT_BOW = new THREE.MeshPhongMaterial({ color: 0x4a2c14 });
-function makeBow(len) {
-    const geo = new THREE.BoxGeometry(0.008, 0.008, len);
-    geo.translate(0, 0, -len / 2);
-    return new THREE.Mesh(geo, MAT_BOW);
+// 弓はPolyfork「String Bow」(Symphony Stagecraft kit) の埋め込みメッシュ
+// (二重奏シミュレーターの弓試作から移植、mjsソースは不使用)。
+// 元モデル座標: y=全長(ボタン端0〜弓先0.751) / x=毛(-0.0175)〜棹(+0.019) /
+// z=毛束の幅(±0.0106)。弓グループのローカル座標へ変換済み:
+// 原点=握り(元モデル y=0.086、フロッグのすぐ上)、-z=弓先方向、+y=弦から離れる向きで
+// 毛の弦に当たる面が y=0 の接弦ライン上に来る。実寸固定で身長には連動させない。
+// 描画時は弓全体を弓先側へ BOW_GRIP_SHIFT ずらし、手の中心が緑の革巻きの
+// 上に来てボタン側に余りが見えるようにする (手・指の造形は変えない)。
+const BOW_GRIP_SHIFT = 0.005; // 二重奏側で確定した値 (手が緑の革巻きのところら辺に来る位置)
+// ピチカート時も緑の革巻きを持つ (2026-12-26 ユーザー指示)。
+// ピチカートの手の目標にはアルコの手の寄せ (bowHandOffsetLocal) が乗らないため、
+// アルコと同じずらし量では緑の革巻きが手より弓先側に出てしまう。弓原点の
+// オフセットは posePlayer 側でアルコと同じに保ち、ずらし量を負にして弓全体を
+// 元側へ寄せ、手の中心が緑の革巻きに来るようにする (描画比較で決定)。
+// アルコ⇔ピチカートの移行は pizzW のフェードで滑らかに切り替える
+const BOW_PIZZ_GRIP_SHIFT = -0.035;
+// 弓を手に対して矢印の下方向 (毛・フロッグ側) へずらす量。手は上げない。
+// n方向 (弦から離れる向きの逆) と f方向 (指板側) の合成で、接弦は
+// f方向は弦の上の移動、n方向は僅かなピッチで補償する
+const BOW_DOWN_N = 0.007, BOW_DOWN_F = 0.004;
+const POLYFORK_BOW_PARTS = [
+        {p:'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yP8aAirNNgBVAhfHOAAaAirNyP8aAirNyv9VAhfHNgBVAhfHOAAaAirNggChAhrHhwBpAizNOAAaAirNNgBVAhfHggChAhrHhwBpAizNggANAx7HhwDYAjDNhwBpAizNggChAhrHggANAx7HhwDYAjDNNgBZAyHHOAAnAzLNhwDYAjDNggANAx7HNgBZAyHHOAAnAzLNyv9ZAyHHyP8nAzLNOAAnAzLNNgBZAyHHyv9ZAyHHyv9ZAyHHgv9FAwvBfv8NAx7Hyv9ZAyHHzP+OAw7Bgv9FAwvBfv8NAx7Hgv/dAgjBfv+hAhrHfv8NAx7Hgv9FAwvBgv/dAgjBfv+hAhrHzP+TAgXByv9VAhfHfv+hAhrHgv/dAgjBzP+TAgXByv9VAhfHNACTAgXBNgBVAhfHyv9VAhfHzP+TAgXBNACTAgXBNgBVAhfHfgDdAgjBggChAhrHNgBVAhfHNACTAgXBfgDdAgjBggChAhrHfgBFAwvBggANAx7HggChAhrHfgDdAgjBfgBFAwvBggANAx7HNACOAw7BNgBZAyHHggANAx7HfgBFAwvBNACOAw7BNgBZAyHHzP+OAw7Byv9ZAyHHNgBZAyHHNACOAw7BzP+OAw7BzP+OAw7Bh/90A/i6gv9FAwvBzP+OAw7Bzv+6A/q6h/90A/i6gv9FAwvBh/8PA/a6gv/dAgjBgv9FAwvBh/90A/i6h/8PA/a6gv/dAgjBzv/IAvS6zP+TAgXBgv/dAgjBh/8PA/a6zv/IAvS6zP+TAgXBMgDIAvS6NACTAgXBzP+TAgXBzv/IAvS6MgDIAvS6NACTAgXBeQAPA/a6fgDdAgjBNACTAgXBMgDIAvS6eQAPA/a6fgDdAgjBeQB0A/i6fgBFAwvBfgDdAgjBeQAPA/a6eQB0A/i6fgBFAwvBMgC6A/q6NACOAw7BfgBFAwvBeQB0A/i6MgC6A/q6NACOAw7Bzv+6A/q6zP+OAw7BNACOAw7BMgC6A/q6zv+6A/q6zv+6A/q6jP+LA+a0h/90A/i6zv+6A/q60P/PA+e0jP+LA+a0h/90A/i6jP8rA+S0h/8PA/a6h/90A/i6jP+LA+a0jP8rA+S0h/8PA/a60P/mAuO0zv/IAvS6h/8PA/a6jP8rA+S00P/mAuO0zv/IAvS6MADmAuO0MgDIAvS6zv/IAvS60P/mAuO0MADmAuO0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5wCNAYkE5wBBAYkEPgFMAXAE5wCNAYkEPgFMAXAEPgGDAXAE5wBBAYkE5wAMAVMEPgElAUkE5wBBAYkEPgElAUkEPgFMAXAE5wAMAVME5wAMAQcEPgElARIE5wAMAVMEPgElARIEPgElAUkE5wAMAQcE5wBBAdIDPgFMAesD5wAMAQcEPgFMAesDPgElARIE5wBBAdID5wCNAdIDPgGDAesD5wBBAdIDPgGDAesDPgFMAesD5wCNAdID5wDDAQcEPgGqARIE5wCNAdIDPgGqARIEPgGDAesD5wDDAQcE5wDDAVMEPgGqAUkE5wDDAQcEPgGqAUkEPgGqARIEPgGqAUkEPgGDAXAEPgFMAXAEPgGqAUkEPgFMAXAEPgElAUkEPgGqAUkEPgElAUkEPgElARIEPgGqAUkEPgElARIEPgFMAesDPgGqAUkEPgFMAesDPgGDAesDPgGqAUkEPgGDAesDPgGqARIEpQABALQApQCdALazpQCdALQApQABALQApQABALazpQCdALazpQCdALQAW/+dALazW/+dALQApQCdALQApQCdALazW/+dALazW/+dALQAW/8BALazW/8BALQAW/+dALQAW/+dALazW/8BALazW/8BALQApQABALazpQABALQAW/8BALQAW/8BALazpQABALazzADCA/i2zADXAvi2zADhAaW2zABzAwOzzADfA260zADCA/i2zABTAD+zzAABA1uyzABzAwOzzAAKABa0zAAKAImzzABTAD+zzADhAaW2zAAuAcK1zADmAG60zABzAwOzzADCA/i2zADhAaW2zAAKABa0zABTAD+zzABzAwOzzABzAwOzzADhAaW2zADmAG60zADmAG60zAAKABa0zABzAwOzNP/hAaW2NP/XAvi2NP/CA/i2NP/CA/i2NP/fA260NP9zAwOzNP9zAwOzNP8BA1uyNP9TAD+zNP9TAD+zNP8KAImzNP8KABa0NP/mAG60NP8uAcK1NP/hAaW2NP/hAaW2NP/CA/i2NP9zAwOzNP9zAwOzNP9TAD+zNP8KABa0NP/mAG60NP/hAaW2NP9zAwOzNP9zAwOzNP8KABa0NP/mAG60zADCA/i2zADfA260qADlAxy3zADfA260qAADBGq0qADlAxy3qADlAxy3qAADBGq0WP/lAxy3qAADBGq0WP8DBGq0WP/lAxy3WP/lAxy3WP8DBGq0NP/CA/i2WP8DBGq0NP/fA260NP/CA/i2zADfA260zABzAwOzqAADBGq0zABzAwOzqACUA/OyqAADBGq0qAADBGq0qACUA/OyWP8DBGq0qACUA/OyWP+UA/OyWP8DBGq0WP8DBGq0WP+UA/OyNP/fA260WP+UA/OyNP9zAwOzNP/fA260zABzAwOzzAABA1uyqACUA/OyzAABA1uyqAAQAzCyqACUA/OyqACUA/OyqAAQAzCyWP+UA/OyqAAQAzCyWP8QAzCyWP+UA/OyWP+UA/OyWP8QAzCyNP9zAwOzWP8QAzCyNP8BA1uyNP9zAwOzzAABA1uyzABTAD+zqAAQAzCyzABTAD+zqABAACCzqAAQAzCyqAAQAzCyqABAACCzWP8QAzCyqABAACCzWP9AACCzWP8QAzCyWP8QAzCyWP9AACCzNP8BA1uyWP9AACCzNP9TAD+zNP8BA1uyzABTAD+zzAAKAImzqABAACCzzAAKAImzqADm/3qzqABAACCzqABAACCzqADm/3qzWP9AACCzqADm/3qzWP/m/3qzWP9AACCzWP9AACCzWP/m/3qzNP9TAD+zWP/m/3qzNP8KAImzNP9TAD+zzAAKAImzzAAKABa0qADm/3qzzAAKABa0qADm/y60qADm/3qzqADm/3qzqADm/y60WP/m/3qzqADm/y60WP/m/y60WP/m/3qzWP/m/3qzWP/m/y60NP8KAImzWP/m/y60NP8KABa0NP8KAImzzAAKABa0zADmAG60qADm/y60zADmAG60qADHAIi0qADm/y60qADm/y60qADHAIi0WP/m/y60qADHAIi0WP/HAIi0WP/m/y60WP/m/y60WP/HAIi0NP8KABa0WP/HAIi0NP/mAG60NP8KABa0zADmAG60zAAuAcK1qADHAIi0zAAuAcK1qAANAdK1qADHAIi0qADHAIi0qAANAdK1WP/HAIi0qAANAdK1WP8NAdK1WP/HAIi0WP/HAIi0WP8NAdK1NP/mAG60WP8NAdK1NP8uAcK1NP/mAG60zAAuAcK1zADhAaW2qAANAdK1zADhAaW2qADMAcS2qAANAdK1qAANAdK1qADMAcS2WP8NAdK1qADMAcS2WP/MAcS2WP8NAdK1WP8NAdK1WP/MAcS2NP8uAcK1WP/MAcS2NP/hAaW2NP8uAcK1zADhAaW2zADXAvi2qADMAcS2zADXAvi2qADRAhy3qADMAcS2qADMAcS2qADRAhy3WP/MAcS2qADRAhy3WP/RAhy3WP/MAcS2WP/MAcS2WP/RAhy3NP/hAaW2WP/RAhy3NP/XAvi2NP/hAaW2zADXAvi2zADCA/i2qADRAhy3zADCA/i2qADlAxy3qADRAhy3qADRAhy3qADlAxy3WP/RAhy3qADlAxy3WP/lAxy3WP/RAhy3WP/RAhy3WP/lAxy3NP/XAvi2WP/lAxy3NP/CA/i2NP/XAvi2qADxAkSyqABUACOzkwBUAOCyqADxAkSykwBUAOCykwDJAg+yqABUACOzWP9UACOzbf9UAOCyqABUACOzbf9UAOCykwBUAOCyWP9UACOzWP/xAkSybf/JAg+yWP9UACOzbf/JAg+ybf9UAOCyWP/xAkSyqADxAkSykwDJAg+yWP/xAkSykwDJAg+ybf/JAg+ykwDJAg+ykwBUAOCybf9UAOCykwDJAg+ybf9UAOCybf/JAg+y',c:'BQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOERkOBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFBQQFysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNgmdNOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFOhQFysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrMysrM',i:'AAABAAIAAwAEAAUABgAHAAgACQAKAAsADAANAA4ADwAQABEAEgATABQAFQAWABcAGAAZABoAGwAcAB0AHgAfACAAIQAiACMAJAAlACYAJwAoACkAKgArACwALQAuAC8AMAAxADIAMwA0ADUANgA3ADgAOQA6ADsAPAA9AD4APwBAAEEAQgBDAEQARQBGAEcASABJAEoASwBMAE0ATgBPAFAAUQBSAFMAVABVAFYAVwBYAFkAWgBbAFwAXQBeAF8AYABhAGIAYwBkAGUAZgBnAGgAaQBqAGsAbABtAG4AbwBwAHEAcgBzAHQAdQB2AHcAeAB5AHoAewB8AH0AfgB/AIAAgQCCAIMAhACFAIYAhwCIAIkAigCLAIwAjQCOAI8AkACRAJIAkwCUAJUAlgCXAJgAmQCaAJsAnACdAJ4AnwCgAKEAogCjAKQApQCmAKcAqACpAKoAqwCsAK0ArgCvALAAsQCyALMAtAC1ALYAtwC4ALkAugC7ALwAvQC+AL8AwADBAMIAwwDEAMUAxgDHAMgAyQDKAMsAzADNAM4AzwDQANEA0gDTANQA1QDWANcA2ADZANoA2wDcAN0A3gDfAOAA4QDiAOMA5ADlAOYA5wDoAOkA6gDrAOwA7QDuAO8A8ADxAPIA8wD0APUA9gD3APgA+QD6APsA/AD9AP4A/wAAAQEBAgEDAQQBBQEGAQcBCAEJAQoBCwEMAQ0BDgEPARABEQESARMBFAEVARYBFwEYARkBGgEbARwBHQEeAR8BIAEhASIBIwEkASUBJgEnASgBKQEqASsBLAEtAS4BLwEwATEBMgEzATQBNQE2ATcBOAE5AToBOwE8AT0BPgE/AUABQQFCAUMBRAFFAUYBRwFIAUkBSgFLAUwBTQFOAU8BUAFRAVIBUwFUAVUBVgFXAVgBWQFaAVsBXAFdAV4BXwFgAWEBYgFjAWQBZQFmAWcBaAFpAWoBawFsAW0BbgFvAXABcQFyAXMBdAF1AXYBdwF4AXkBegF7AXwBfQF+AX8BgAGBAYIBgwGEAYUBhgGHAYgBiQGKAYsBjAGNAY4BjwGQAZEBkgGTAZQBlQGWAZcBmAGZAZoBmwGcAZ0BngGfAaABoQGiAaMBpAGlAaYBpwGoAakBqgGrAawBrQGuAa8BsAGxAbIBswG0AbUBtgG3AbgBuQG6AbsBvAG9Ab4BvwHAAcEBwgHDAcQBxQHGAccByAHJAcoBywHMAc0BzgHPAdAB0QHSAdMB1AHVAdYB1wHYAdkB2gHbAdwB3QHeAd8B4AHhAeIB4wHkAeUB5gHnAegB6QHqAesB7AHtAe4B7wHwAfEB8gHzAfQB9QH2AfcB+AH5AfoB+wH8Af0B/gH/AQACAQICAgMCBAIFAgYCBwIIAgkCCgILAgwCDQIOAg8CEAIRAhICEwIUAhUCFgIXAhgCGQIaAhsCHAIdAh4CHwIgAiECIgIjAiQCJQImAicCKAIpAioCKwIsAi0CLgIvAjACMQIyAjMCNAI1AjYCNwI4AjkCOgI7AjwCPQI+Aj8CQAJBAkICQwJEAkUCRgJHAkgCSQJKAksCTAJNAk4CTwJQAlECUgJTAlQCVQJWAlcCWAJZAloCWwJcAl0CXgJfAmACYQJiAmMCZAJlAmYCZwJoAmkCagJrAmwCbQJuAm8CcAJxAnICcwJ0AnUCdgJ3AngCeQJ6AnsCfAJ9An4CfwKAAoECggKDAoQChQKGAocCiAKJAooCiwKMAo0CjgKPApACkQKSApMClAKVApYClwKYApkCmgKbApwCnQKeAp8CoAKhAqICowKkAqUCpgKnAqgCqQKqAqsCrAKtAq4CrwKwArECsgKzArQCtQK2ArcCuAK5AroCuwK8Ar0CvgK/AsACwQLCAsMCxALFAsYCxwLIAskCygLLAswCzQLOAs8C0ALRAtIC0wLUAtUC1gLXAtgC2QLaAtsC3ALdAt4C3wLgAuEC4gLjAuQC5QLmAucC6ALpAuoC6wLsAu0C7gLvAvAC8QLyAvMC9AL1AvYC9wL4AvkC+gL7AvwC/QL+Av8CAAMBAwIDAwMEAwUDBgMHAwgDCQMKAwsDDAMNAw4DDwMQAxEDEgMTAxQDFQMWAxcDGAMZAxoDGwMcAx0DHgMfAyADIQMiAyMDJAMlAyYDJwMoAykDKgMrAywDLQMuAy8DMAMxAzIDMwM0AzUDNgM3AzgDOQM6AzsDPAM9Az4DPwNAA0EDQgNDA0QDRQNGA0cDSANJA0oDSwNMA00DTgNPA1ADUQNSA1MDVANVA1YDVwNYA1kDWgNbA1wDXQNeA18DYANhA2IDYwNkA2UDZgNnA2gDaQNqA2sDbANtA24DbwNwA3EDcgNzA3QDdQN2A3cDeAN5A3oDewN8A30DfgN/A4ADgQOCA4MDhAOFA4YDhwOIA4kDigOLA4wDjQOOA48DkAORA5IDkwOUA5UDlgOXA5gDmQOaA5sDnAOdA54DnwOgA6EDogOjA6QDpQOmA6cDqAOpA6oDqwOsA60DrgOvA7ADsQOyA7MDtAO1A7YDtwO4A7kDugO7A7wDvQO+A78DwAPBA8IDwwPEA8UDxgPHA8gDyQPKA8sDzAPNA84DzwPQA9ED0gPTA9QD1QPWA9cD2APZA9oD2wPcA90D3gPfA+AD4QPiA+MD5APlA+YD5wPoA+kD6gPrA+wD7QPuA+8D8APxA/ID8wP0A/UD9gP3A/gD+QP6A/sD/AP9A/4D/wMABAEEAgQDBAQEBQQGBAcECAQJBAoECwQMBA0EDgQPBBAEEQQSBBMEFAQVBBYEFwQYBBkEGgQbBBwEHQQeBB8EIAQhBCIEIwQkBCUEJgQnBCgEKQQqBCsELAQtBC4ELwQwBDEEMgQzBDQENQQ2BDcEOAQ5BDoEOwQ8BD0EPgQ/BEAEQQRCBEMERARFBEYERwRIBEkESgRLBEwETQROBE8EUARRBFIEUwRUBFUEVgRXBFgEWQRaBFsEXARdBF4EXwRgBGEEYgRjBGQEZQRmBGcEaARpBGoEawRsBG0EbgRvBHAEcQRyBHMEdAR1BHYEdwR4BHkEegR7BHwEfQR+BH8EgASBBIIEgwSEBIUEhgSHBIgEiQSKBIsEjASNBI4EjwSQBJEEkgSTBJQElQSWBJcEmASZBJoEmwScBJ0EngSfBKAEoQSiBKMEpASlBKYEpwSoBKkEqgSrBKwErQSuBK8EsASxBLIEswS0BLUEtgS3BLgEuQS6BLsEvAS9BL4EvwTABMEEwgTDBMQExQTGBMcEyATJBMoEywTMBM0EzgTPBNAE0QTSBNME1ATVBNYE1wTYBNkE2gTbBNwE3QTeBN8E4AThBOIE4wTkBOUE5gTnBOgE6QTqBOsE7ATtBO4E7wTwBPEE8gTzBPQE9QT2BPcE+AT5BPoE+wT8BP0E/gT/BAAFAQUCBQMFBAUFBQYFBwUIBQkFCgULBQwFDQUOBQ8FEAURBRIFEwUUBRUFFgUXBRgFGQUaBRsFHAUdBR4FHwUgBSEFIgUjBSQFJQUmBScFKAUpBSoFKwUsBS0FLgUvBTAFMQUyBTMFNAU1BTYFNwU4BTkFOgU7BTwFPQU+BT8FQAVBBUIFQwVEBUUFRgVHBUgFSQVKBUsFTAVNBU4FTwVQBVEFUgVTBVQFVQVWBVcFWAVZBVoFWwVcBV0FXgVfBWAFYQViBWMFZAVlBWYFZwVoBWkFagVrBWwFbQVuBW8FcAVxBXIFcwV0BXUFdgV3BXgFeQV6BXsFfAV9BX4FfwWABYEFggWDBYQFhQWGBYcF'},
+        {p:'AABbAxQKw//tAxQKbv+XAxQKAABbAxQKbv+XAxQKbv8eAxQKAABbAxQKbv8eAxQKw//JAhQKAABbAxQKw//JAhQKPQDJAhQKAABbAxQKPQDJAhQKkgAeAxQKAABbAxQKkgAeAxQKkgCXAxQKAABbAxQKkgCXAxQKPQDtAxQKAABbAxQKPQDtAxQKw//tAxQKw//tAxQKNf+vA8kJbv+XAxQKw//tAxQKrP8mBMkJNf+vA8kJbv+XAxQKNf8HA8kJbv8eAxQKbv+XAxQKNf+vA8kJNf8HA8kJbv8eAxQKrP+QAskJw//JAhQKbv8eAxQKNf8HA8kJrP+QAskJw//JAhQKVACQAskJPQDJAhQKw//JAhQKrP+QAskJVACQAskJPQDJAhQKywAHA8kJkgAeAxQKPQDJAhQKVACQAskJywAHA8kJkgAeAxQKywCvA8kJkgCXAxQKkgAeAxQKywAHA8kJywCvA8kJkgCXAxQKVAAmBMkJPQDtAxQKkgCXAxQKywCvA8kJVAAmBMkJPQDtAxQKrP8mBMkJw//tAxQKPQDtAxQKVAAmBMkJrP8mBMkJrP8mBMkJNf+vA2AJNf+vA8kJrP8mBMkJrP8mBGAJNf+vA2AJNf+vA8kJNf8HA2AJNf8HA8kJNf+vA8kJNf+vA2AJNf8HA2AJNf8HA8kJrP+QAmAJrP+QAskJNf8HA8kJNf8HA2AJrP+QAmAJrP+QAskJVACQAmAJVACQAskJrP+QAskJrP+QAmAJVACQAmAJVACQAskJywAHA2AJywAHA8kJVACQAskJVACQAmAJywAHA2AJywAHA8kJywCvA2AJywCvA8kJywAHA8kJywAHA2AJywCvA2AJywCvA8kJVAAmBGAJVAAmBMkJywCvA8kJywCvA2AJVAAmBGAJVAAmBMkJrP8mBGAJrP8mBMkJVAAmBMkJVAAmBGAJrP8mBGAJrP8mBNoHbv+XA0QHNf+vA9oHrP8mBNoHw//tA0QHbv+XA0QHNf+vA9oHbv8eA0QHNf8HA9oHNf+vA9oHbv+XA0QHbv8eA0QHNf8HA9oHw//IAkQHrP+QAtoHNf8HA9oHbv8eA0QHw//IAkQHrP+QAtoHPQDIAkQHVACQAtoHrP+QAtoHw//IAkQHPQDIAkQHVACQAtoHkgAeA0QHywAHA9oHVACQAtoHPQDIAkQHkgAeA0QHywAHA9oHkgCXA0QHywCvA9oHywAHA9oHkgAeA0QHkgCXA0QHywCvA9oHPQDtA0QHVAAmBNoHywCvA9oHkgCXA0QHPQDtA0QHVAAmBNoHw//tA0QHrP8mBNoHVAAmBNoHPQDtA0QHw//tA0QHwv/wA0z8Nv+vAxb8av+ZA0z8wv/wA0z8rP8lBBb8Nv+vAxb8av+ZA0z8Nv8HAxb8av8dA0z8av+ZA0z8Nv+vAxb8Nv8HAxb8av8dA0z8rP+QAhb8wv/FAkz8av8dA0z8Nv8HAxb8rP+QAhb8wv/FAkz8VACQAhb8PgDFAkz8wv/FAkz8rP+QAhb8VACQAhb8PgDFAkz8ygAHAxb8lgAdA0z8PgDFAkz8VACQAhb8ygAHAxb8lgAdA0z8ygCvAxb8lgCZA0z8lgAdA0z8ygAHAxb8ygCvAxb8lgCZA0z8VAAlBBb8PgDwA0z8lgCZA0z8ygCvAxb8VAAlBBb8PgDwA0z8rP8lBBb8wv/wA0z8PgDwA0z8VAAlBBb8rP8lBBb8rP8lBBb8Nv+vA4r3Nv+vAxb8rP8lBBb8rP8lBIr3Nv+vA4r3Nv+vAxb8Nv8HA4r3Nv8HAxb8Nv+vAxb8Nv+vA4r3Nv8HA4r3Nv8HAxb8rP+QAor3rP+QAhb8Nv8HAxb8Nv8HA4r3rP+QAor3rP+QAhb8VACQAor3VACQAhb8rP+QAhb8rP+QAor3VACQAor3VACQAhb8ygAHA4r3ygAHAxb8VACQAhb8VACQAor3ygAHA4r3ygAHAxb8ygCvA4r3ygCvAxb8ygAHAxb8ygAHA4r3ygCvA4r3ygCvAxb8VAAlBIr3VAAlBBb8ygCvAxb8ygCvA4r3VAAlBIr3VAAlBBb8rP8lBIr3rP8lBBb8VAAlBBb8VAAlBIr3rP8lBIr3rP8lBIr3av+ZA1T3Nv+vA4r3rP8lBIr3wv/wA1T3av+ZA1T3Nv+vA4r3av8dA1T3Nv8HA4r3Nv+vA4r3av+ZA1T3av8dA1T3Nv8HA4r3wv/FAlT3rP+QAor3Nv8HA4r3av8dA1T3wv/FAlT3rP+QAor3PgDFAlT3VACQAor3rP+QAor3wv/FAlT3PgDFAlT3VACQAor3lgAdA1T3ygAHA4r3VACQAor3PgDFAlT3lgAdA1T3ygAHA4r3lgCZA1T3ygCvA4r3ygAHA4r3lgAdA1T3lgCZA1T3ygCvA4r3PgDwA1T3VAAlBIr3ygCvA4r3lgCZA1T3PgDwA1T3VAAlBIr3wv/wA1T3rP8lBIr3VAAlBIr3PgDwA1T3wv/wA1T3FAHp/zIBFAHp/zAAFAHcADAAFAHcADAAFAHcADIBFAHp/zIB7P7cADAA7P7p/zAA7P7p/zIB7P7p/zIB7P7cADIB7P7cADAAFAHp/zIBFAHcADIB/ADR/0oBFAHcADIB/AD0AEoB/ADR/0oB/ADR/0oB/AD0AEoBBP/R/0oB/AD0AEoBBP/0AEoBBP/R/0oBBP/R/0oBBP/0AEoB7P7p/zIBBP/0AEoB7P7cADIB7P7p/zIBFAHcADIBFAHcADAA/AD0AEoBFAHcADAA/AD0ABgA/AD0AEoB/AD0AEoB/AD0ABgABP/0AEoB/AD0ABgABP/0ABgABP/0AEoBBP/0AEoBBP/0ABgA7P7cADIBBP/0ABgA7P7cADAA7P7cADIBFAHcADAAFAHp/zAA/AD0ABgAFAHp/zAA/ADR/xgA/AD0ABgA/AD0ABgA/ADR/xgABP/0ABgA/ADR/xgABP/R/xgABP/0ABgABP/0ABgABP/R/xgA7P7cADAABP/R/xgA7P7p/zAA7P7cADAAFAHp/zAAFAHp/zIB/ADR/xgAFAHp/zIB/ADR/0oB/ADR/xgA/ADR/xgA/ADR/0oBBP/R/xgA/ADR/0oBBP/R/0oBBP/R/xgABP/R/xgABP/R/0oB7P7p/zAABP/R/0oB7P7p/zIB7P7p/zAAtAB8AP8GtADLAv8GnACzAikHtAB8AP8GnACzAikHnACUACkHtADLAv8GTP/LAv8GZP+zAikHtADLAv8GZP+zAikHnACzAikHTP/LAv8GTP98AP8GZP+UACkHTP/LAv8GZP+UACkHZP+zAikHTP98AP8GtAB8AP8GnACUACkHTP98AP8GnACUACkHZP+UACkHnACUACkHnACzAikHZP+zAikHnACUACkHZP+zAikHZP+UACkHGf/yAfQDGf+hAaMD+P6ZAbYDGf/yAfQD+P6ZAbYD+P7eAfwDGf+hAaMDGf8uAaMD+P42AbYDGf+hAaMD+P42AbYD+P6ZAbYDGf8uAaMDGf/dAPQD+P7wAPwDGf8uAaMD+P7wAPwD+P42AbYDGf/dAPQDGf/dAGcE+P7wAF8EGf/dAPQD+P7wAF8E+P7wAPwDGf/dAGcEGf8uAbgE+P42AaQEGf/dAGcE+P42AaQE+P7wAF8EGf8uAbgEGf+hAbgE+P6ZAaQEGf8uAbgE+P6ZAaQE+P42AaQEGf+hAbgEGf/yAWcE+P7eAV8EGf+hAbgE+P7eAV8E+P6ZAaQEGf/yAWcEGf/yAfQD+P7eAfwDGf/yAWcE+P7eAfwD+P7eAV8E+P7eAfwD+P6ZAbYD+P42AbYD+P7eAfwD+P42AbYD+P7wAPwD+P7eAfwD+P7wAPwD+P7wAF8E+P7eAfwD+P7wAF8E+P42AaQE+P7eAfwD+P42AaQE+P6ZAaQE+P7eAfwD+P6ZAaQE+P7eAV8E5wDyAWcE5wChAbgECAGZAaQE5wDyAWcECAGZAaQECAHeAV8E5wChAbgE5wAuAbgECAE2AaQE5wChAbgECAE2AaQECAGZAaQE5wAuAbgE5wDdAGcECAHwAF8E5wAuAbgECAHwAF8ECAE2AaQE5wDdAGcE5wDdAPQDCAHwAPwD5wDdAGcECAHwAPwDCAHwAF8E5wDdAPQD5wAuAaMDCAE2AbYD5wDdAPQDCAE2AbYDCAHwAPwD5wAuAaMD5wChAaMDCAGZAbYD5wAuAaMDCAGZAbYDCAE2AbYD5wChAaMD5wDyAfQDCAHeAfwD5wChAaMDCAHeAfwDCAGZAbYD5wDyAfQD5wDyAWcECAHeAV8E5wDyAfQDCAHeAV8ECAHeAfwDCAHeAV8ECAGZAaQECAE2AaQECAHeAV8ECAE2AaQECAHwAF8ECAHeAV8ECAHwAF8ECAHwAPwDCAHeAV8ECAHwAPwDCAE2AbYDCAHeAV8ECAE2AbYDCAGZAbYDCAHeAV8ECAGZAbYDCAHeAfwD',c:'WFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRFWFRF',i:'AAABAAIAAwAEAAUABgAHAAgACQAKAAsADAANAA4ADwAQABEAEgATABQAFQAWABcAGAAZABoAGwAcAB0AHgAfACAAIQAiACMAJAAlACYAJwAoACkAKgArACwALQAuAC8AMAAxADIAMwA0ADUANgA3ADgAOQA6ADsAPAA9AD4APwBAAEEAQgBDAEQARQBGAEcASABJAEoASwBMAE0ATgBPAFAAUQBSAFMAVABVAFYAVwBYAFkAWgBbAFwAXQBeAF8AYABhAGIAYwBkAGUAZgBnAGgAaQBqAGsAbABtAG4AbwBwAHEAcgBzAHQAdQB2AHcAeAB5AHoAewB8AH0AfgB/AIAAgQCCAIMAhACFAIYAhwCIAIkAigCLAIwAjQCOAI8AkACRAJIAkwCUAJUAlgCXAJgAmQCaAJsAnACdAJ4AnwCgAKEAogCjAKQApQCmAKcAqACpAKoAqwCsAK0ArgCvALAAsQCyALMAtAC1ALYAtwC4ALkAugC7ALwAvQC+AL8AwADBAMIAwwDEAMUAxgDHAMgAyQDKAMsAzADNAM4AzwDQANEA0gDTANQA1QDWANcA2ADZANoA2wDcAN0A3gDfAOAA4QDiAOMA5ADlAOYA5wDoAOkA6gDrAOwA7QDuAO8A8ADxAPIA8wD0APUA9gD3APgA+QD6APsA/AD9AP4A/wAAAQEBAgEDAQQBBQEGAQcBCAEJAQoBCwEMAQ0BDgEPARABEQESARMBFAEVARYBFwEYARkBGgEbARwBHQEeAR8BIAEhASIBIwEkASUBJgEnASgBKQEqASsBLAEtAS4BLwEwATEBMgEzATQBNQE2ATcBOAE5AToBOwE8AT0BPgE/AUABQQFCAUMBRAFFAUYBRwFIAUkBSgFLAUwBTQFOAU8BUAFRAVIBUwFUAVUBVgFXAVgBWQFaAVsBXAFdAV4BXwFgAWEBYgFjAWQBZQFmAWcBaAFpAWoBawFsAW0BbgFvAXABcQFyAXMBdAF1AXYBdwF4AXkBegF7AXwBfQF+AX8BgAGBAYIBgwGEAYUBhgGHAYgBiQGKAYsBjAGNAY4BjwGQAZEBkgGTAZQBlQGWAZcBmAGZAZoBmwGcAZ0BngGfAaABoQGiAaMBpAGlAaYBpwGoAakBqgGrAawBrQGuAa8BsAGxAbIBswG0AbUBtgG3AbgBuQG6AbsBvAG9Ab4BvwHAAcEBwgHDAcQBxQHGAccByAHJAcoBywHMAc0BzgHPAdAB0QHSAdMB1AHVAdYB1wHYAdkB2gHbAdwB3QHeAd8B4AHhAeIB4wHkAeUB5gHnAegB6QHqAesB7AHtAe4B7wHwAfEB8gHzAfQB9QH2AfcB+AH5AfoB+wH8Af0B/gH/AQACAQICAgMCBAIFAgYCBwIIAgkCCgILAgwCDQIOAg8CEAIRAhICEwIUAhUCFgIXAhgCGQIaAhsCHAIdAh4CHwIgAiECIgIjAiQCJQImAicCKAIpAioCKwIsAi0C'}
+];
+let polyforkBowGeos = null;
+function polyforkBowMeshes() {
+    if (!polyforkBowGeos) {
+        const dec = s => { const b = atob(s), u = new Uint8Array(b.length); for (let k = 0; k < b.length; k++) u[k] = b.charCodeAt(k); return u; };
+        polyforkBowGeos = POLYFORK_BOW_PARTS.map(part => {
+            const pi = new Int16Array(dec(part.p).buffer), cb = dec(part.c), idx = new Uint16Array(dec(part.i).buffer);
+            const pos = new Float32Array(pi.length), col = new Float32Array(cb.length);
+            for (let k = 0; k < pi.length; k++) pos[k] = pi[k] / 30000;
+            for (let k = 0; k < cb.length; k++) col[k] = cb[k] / 255;
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+            geo.setIndex(new THREE.BufferAttribute(idx, 1));
+            geo.computeVertexNormals();
+            return geo;
+        });
+    }
+    const g = new THREE.Group();
+    const mats = [new THREE.MeshPhongMaterial({ vertexColors: true, shininess: 18 }),
+                  new THREE.MeshPhongMaterial({ vertexColors: true, shininess: 70 })];
+    polyforkBowGeos.forEach((geo, k) => g.add(new THREE.Mesh(geo, mats[k])));
+    return g;
+}
+// 楽器ごとの実寸の弓長 (vn 約75cm / va 約74.5cm / vc 約72cm) に合わせて
+// 同じモデルを均一スケールする。原点=握り、軸はローカル-Z（弓先方向）。
+function makeBow(len, thick = 1) {
+    const bow = new THREE.Group();
+    const stick = polyforkBowMeshes();
+    const k = len / 0.751;
+    // 長さは楽器ごとの実寸、太さはビオラ少し太く・チェロはさらに太く (フロッグも広い)
+    stick.scale.set(k * thick, k * thick, k);
+    stick.position.set(0, 0, -BOW_GRIP_SHIFT * k);
+    bow.add(stick);
+    bow.userData.stick = stick; // ピチカート時の握り位置切替で使う
+    bow.userData.k = k;
+    return bow;
 }
 function orientAlong(mesh, axisDir) {
     mesh.quaternion.copy(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), axisDir.clone().normalize()));
@@ -1495,10 +1677,10 @@ function attachInstrument(person, kind) {
         inst.sphereOffset = new THREE.Vector3(0, (h - headH * 0.5) - u.eyeY, 0); // headParts 原点→頭球中心
         inst.headRadius = headRadius;
         deriveViolinPoints(inst);
-        inst.bowLen = 0.58 * s;
-        inst.bow = makeBow(inst.bowLen);
+        inst.bowLen = kind === 'viola' ? 0.745 : 0.751; // 実寸固定 (身長・楽器スケールに連動させない)
+        inst.bow = makeBow(inst.bowLen, kind === 'viola' ? 1.10 : 1);
         (person.parent || person).add(inst.bow); // 弓は stage 子として置き、毎フレーム手の実位置へ合わせる
-        inst.baseDist = 0.29; // フロッグ→接触点の基準距離
+        inst.baseDist = 0.31; // 握り原点→接触点の基準距離 (dist 0.06〜0.56 の中心)
     } else if (kind === 'cello') {
         // 修正22: 楽器寸法は身長で変えない（二重奏シミュレーターと同じく固定寸法）。
         // cs = h/1.75 による全寸法スケールを廃止し、cs=1 の実物 4/4 寸法を絶対定数として使う。
@@ -1556,7 +1738,7 @@ function attachInstrument(person, kind) {
         // アンカー z 大」「ピン先端 ⇔ アンカー z 小」の三角、(2) 左肘反転は lift
         // （左手の高さ）とヨーで決まり、ヨーを -0.58 まで振って x を +0.14 へ寄せると
         // lift 0.22 でも反転が消えること。最終形: rotX=-0.42 / ヨー -0.62 / x +0.14 /
-        // baseDist=0.21（固定）、アンカー z = 0.455 + 0.05*r（140: 0.495 / 175: 0.505 /
+        // baseDist=0.275（固定）、アンカー z = 0.455 + 0.05*r（140: 0.495 / 175: 0.505 /
         // 200: 0.512）、lift = 0.665 - 0.55*r（140: +0.225 / 175: +0.115 / 200: +0.036、
         // r = 身長/1.75）。先端 (person): 140 (-0.028, 0.605) / 175 (-0.039, 0.631) /
         // 200 (-0.048, 0.650)（足元中央 (0, 0.44) からの距離 0.168 / 0.195 / 0.215）。
@@ -1585,7 +1767,7 @@ function attachInstrument(person, kind) {
         inst.celloPivotBottom = true;
         inst.celloAnchorZBase = 0.16;  // アンカー z = base + perCs * r（修正27: 両腿で挟むため身長連動を強めた）
         inst.celloAnchorZPerCs = 0.175; // 実効アンカー z: 140cm 0.30 / 158cm 0.32 / 175cm 0.335 / 200cm 0.36
-        inst.baseDist = 0.21; // フロッグ→接触点の基準距離（修正22: 固定寸法化に伴い絶対値。窓 [0.02, 0.40] の中心。修正20: 0.14 では effectiveStroke の base-0.02 クランプで実効幅が 0.24m に留まるため弓の中央寄りへ移す。修正21: 中心線チェーン化（接触点 x=0・弓軸=胴ローカル +x）に伴い窓を再探索。肘オフセット y の符号反転は along ≈ 0.413 から（窓 0.42 では端のサンプルだけ offY 最大 +0.011 の graze、解剖学マージンは +0.27 以上を維持するも wrong-side 0 の条件を割るため不採用）。窓 [0.02, 0.40] では step 0.25 でも wrong-side 0 を確認し、使用幅は 175cm で 0.33m → 0.38m へ拡大した）
+        inst.baseDist = 0.17; // 基準距離。持ち手オフセット0.22を足した握り原点→接触点は0.39m中心・実効0.20〜0.58m
         // 楽器全体の持ち上げ量（layoutCello のネックトップ目標 = 顎 + 0.05 + lift）。
         // 修正22: 固定寸法化に伴い再 fit。lift = 0.665 - 0.55*r（140: +0.225 /
         // 175: +0.115 / 200: +0.036）。小さい奏者ほど実物大チェロを持ち上げる形になる。
@@ -1618,8 +1800,8 @@ function attachInstrument(person, kind) {
         const pin = cylBetween(0.006, 1, MAT_PIN);
         person.add(pin);
         inst.endpin = pin;
-        inst.bowLen = 0.70;
-        inst.bow = makeBow(inst.bowLen);
+        inst.bowLen = 0.72; // チェロ弓の実寸 (約72cm)
+        inst.bow = makeBow(inst.bowLen, 1.20);
         (person.parent || person).add(inst.bow); // 弓は stage 子として置き、毎フレーム手の実位置へ合わせる
         // 弓軸は layoutCello が胴フレームから決める（修正21: 胴ローカル +x を胴の回転で変換）
         inst.bowAxis = new THREE.Vector3(1, 0, 0);
@@ -1707,14 +1889,29 @@ function layoutCello(person, inst, sphereC) {
 }
 const IDENTITY_Q = new THREE.Quaternion();
 // 上半身（胴・首・頭・肩アンカー）を腰ピボット (0, legH, 0) まわりに Rq だけ傾け、
-// 頭の回転 headQ と合わせて楽器も追従させる。脚・足先は一切動かさない。
+// 頭の回転 headQ と合わせて楽器も追従させる。
+// 立奏だけは骨盤の体重移動 shift を上半身全体の平行移動として掛ける。旧式は
+// ピボット自体を shift したため、回転が小さい時は shift が打ち消されて胴体が
+// 動かず、shift を受けた脚の付け根だけが動いて胴体から離れて見えた。
+// 座奏（チェロ含む）は下半身ほぼ固定で、shift の平行移動は掛けず腰ピボット
+// まわりの回転だけを上半身に出す（旧式はピボットを shift したため胴体では
+// shift がほぼ打ち消されるのに脚の付け根だけが shift 分ずれて、最大約3.6cm
+// 胴体から離れていた）。下半身は静的な座り姿勢で固定する
+// （applyBodyShiftToLegs / poseLegsSeated）。
 // Rq・headQ は person ローカル空間のクォータニオン（中立は IDENTITY_Q）。
-function refreshUpperBody(entry, Rq, headQ, faceQ, shift) {
+function refreshUpperBody(entry, Rq, headQ, faceQ, shift, lagQ) {
     const person = entry.person, inst = entry.inst, u = person.userData;
-    const pivot = new THREE.Vector3(0, u.legH, 0).add(shift || new THREE.Vector3());
-    const moveObj = obj => {
-        obj.position.copy(pivot).add(obj.userData.basePos.clone().sub(pivot).applyQuaternion(Rq));
-    };
+    const standing = playPos === 'standing' && entry.kind !== 'cello';
+    const pivot = new THREE.Vector3(0, u.legH, 0);
+    const moveObj = standing
+        ? obj => {
+            obj.position.copy(pivot).add(shift || new THREE.Vector3())
+                .add(obj.userData.basePos.clone().sub(pivot).applyQuaternion(Rq));
+        }
+        : obj => {
+            obj.position.copy(pivot)
+                .add(obj.userData.basePos.clone().sub(pivot).applyQuaternion(Rq));
+        };
     moveObj(person.torsoMesh); person.torsoMesh.quaternion.copy(Rq);
     moveObj(person.neckMesh);
     // 首は顔の回転の 3 割だけ付いていく（頭だけ大きく回って首が置いていかれる人形感を減らす。
@@ -1742,6 +1939,7 @@ function refreshUpperBody(entry, Rq, headQ, faceQ, shift) {
         // 身体の揺れに少し遅れてついてくる形にする（顎・肩の接触はほぼ保たれる範囲）。
         const g = inst.bodyGroup;
         const instQ = Rq.clone().slerp(headQ, 0.88);
+        if (lagQ) instQ.multiply(lagQ); // scrollLag: 楽器だけ僅かに遅れて付いてくる (vn/va のみ)
         g.position.copy(sphereC).add(inst.headRelPos.clone().applyQuaternion(instQ));
         g.quaternion.copy(instQ).multiply(inst.headRelQuat);
         deriveViolinPoints(inst);
@@ -1763,42 +1961,66 @@ function makeChair(x, z, rotY) {
         m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), a.sub(b).normalize());
         g.add(m); return m;
     };
-    // フレーム: 細い鋼管の4脚（僅かに外開き）＋座下サイドレール。
+    // フレーム: 細い鋼管の4脚（僅かに外開き）＋座下レール。
+    // 座パッドは幅0.456m×奥行き0.396m（ベベル込み）で、下面は y=0.404、
+    // 前縁は z=0.188。旧配置は前脚の上端が z=0.150 と前縁から38mm後ろに
+    // あり、座面の先の部分が脚から離れて浮いて見えた。前脚を座面前寄りへ
+    // 寄せ、脚とレールの上端を座パッド下面へ食い込ませて接続する
+    // （座面寸法・座高・奏者の座り方は変えない）。
     // 背柱は後脚の延長として背パッドの裏で止まる（上レールなし）。
     [-1, 1].forEach(sx => {
-        tube(sx * 0.200, 0.405, 0.150, sx * 0.215, 0.012, 0.178, 0.011);   // 前脚
-        tube(sx * 0.200, 0.405, -0.180, sx * 0.215, 0.012, -0.205, 0.011); // 後脚
-        tube(sx * 0.200, 0.405, -0.180, sx * 0.165, 0.795, -0.145, 0.0105); // 背柱
-        tube(sx * 0.200, 0.398, 0.150, sx * 0.200, 0.398, -0.180, 0.009);  // 座下レール
-        [[sx * 0.215, 0.178], [sx * 0.215, -0.205]].forEach(([fx, fz]) => {
+        // 脚先: 旧配置は脚の下端中心が y=0.012 で、足先キャップ上面
+        // （中心 y=0.004・高さ0.008）の y=0.008 から約3.2〜3.3mm浮いて
+        // いた。脚の傾きのまま下端をキャップ中心の高さ y=0.004 まで
+        // 延ばし（x/z は傾きの延長上）、脚がキャップ内へ入って接続する
+        // 形にする。キャップ下面は y=0 でステージ上面に接する。
+        tube(sx * 0.205, 0.412, 0.175, sx * 0.2203, 0.004, 0.1954, 0.011);   // 前脚（座面前寄りの下へ）
+        tube(sx * 0.205, 0.412, -0.185, sx * 0.2203, 0.004, -0.2105, 0.011); // 後脚
+        tube(sx * 0.205, 0.412, -0.185, sx * 0.165, 0.795, -0.145, 0.0105); // 背柱
+        tube(sx * 0.205, 0.402, 0.175, sx * 0.205, 0.402, -0.185, 0.009);  // 座下サイドレール
+        [[sx * 0.2203, 0.1954], [sx * 0.2203, -0.2105]].forEach(([fx, fz]) => {
             const foot = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.017, 0.008, 12), shell);
             foot.position.set(fx, 0.004, fz); g.add(foot);
         });
     });
-    // 座パッド: 角丸の四角い黒レザー、僅かなクラウンと丸い前縁（上面=CHAIR_H）
+    tube(-0.205, 0.402, 0.175, 0.205, 0.402, 0.175, 0.009);  // 座下前レール（前脚同士を座面下でつなぐ）
+    tube(-0.205, 0.402, -0.185, 0.205, 0.402, -0.185, 0.009); // 座下後レール
+    // 座パッド: 角丸の四角い黒レザー、僅かなクラウンと丸い前縁（上面=CHAIR_H）。
+    // 前部はウォーターフォール形に僅かに落とす（前縁上面で約22mm下）。
+    // 大腿が座面前部に埋まらずに、もう少し深く座れるようにするため
+    // （2026-12-26「もう少しだけ深く」）。座高・座面寸法・脚は変えない。
     const seatPad = (() => {
-        const w = 0.44, d = 0.38, r = 0.05, sh = new THREE.Shape();
-        sh.moveTo(-w / 2 + r, -d / 2);
-        sh.lineTo(w / 2 - r, -d / 2); sh.quadraticCurveTo(w / 2, -d / 2, w / 2, -d / 2 + r);
-        sh.lineTo(w / 2, d / 2 - r); sh.quadraticCurveTo(w / 2, d / 2, w / 2 - r, d / 2);
-        sh.lineTo(-w / 2 + r, d / 2); sh.quadraticCurveTo(-w / 2, d / 2, -w / 2, d / 2 - r);
-        sh.lineTo(-w / 2, -d / 2 + r); sh.quadraticCurveTo(-w / 2, -d / 2, -w / 2 + r, -d / 2);
-        const geo = new THREE.ExtrudeGeometry(sh, {
-            depth: 0.030, bevelEnabled: true, bevelThickness: 0.008,
-            bevelSize: 0.008, bevelSegments: 3, curveSegments: 12, steps: 1,
-        });
-        geo.rotateX(-Math.PI / 2); // 押し出し方向を上向きに
-        const pa = geo.attributes.position; // 上面中央を僅かに盛る（クラウン）
+        // 上面に格子頂点を持つ箱で作る。旧ExtrudeGeometryは上面の頂点が
+        // 輪郭だけのため、前部の落としが面全体に補間され、お尻の下まで
+        // 下がって胴体下端が座面から浮いて見えた（2026-12-26指摘）。
+        // 格子なら落としは前部だけに効き、お尻の下は上面=CHAIR_Hのまま。
+        const geo = new THREE.BoxGeometry(0.456, 0.046, 0.396, 28, 1, 28);
+        const pa = geo.attributes.position;
         for (let i = 0; i < pa.count; i++) {
-            const px = pa.getX(i), py = pa.getY(i), pz = pa.getZ(i);
-            const crown = 0.004 * Math.max(0, 1 - Math.pow(px / 0.23, 2))
-                * Math.max(0, 1 - Math.pow(pz / 0.20, 2))
-                * Math.min(1, Math.max(0, (py - 0.020) / 0.018));
-            pa.setY(i, py + crown);
+            let px = pa.getX(i), py = pa.getY(i), pz = pa.getZ(i);
+            // 角を半径5cmで丸める（輪郭を角丸長方形へ寄せる）
+            const hx = 0.228, hz = 0.198, r = 0.05;
+            const qx = Math.abs(px) - (hx - r), qz = Math.abs(pz) - (hz - r);
+            if (qx > 0 && qz > 0) {
+                const len = Math.hypot(qx, qz);
+                if (len > r) {
+                    px = Math.sign(px) * ((hx - r) + qx / len * r);
+                    pz = Math.sign(pz) * ((hz - r) + qz / len * r);
+                }
+            }
+            if (py > 0.02) { // 上面だけ: クラウンと前部の落とし
+                const crown = 0.004 * Math.max(0, 1 - Math.pow(px / 0.23, 2))
+                    * Math.max(0, 1 - Math.pow(pz / 0.20, 2));
+                const ft = Math.min(1, Math.max(0, (pz - 0.12) / 0.078));
+                const fall = 0.022 * ft * ft * (3 - 2 * ft); // 前部の落とし
+                py = py + crown - fall;
+            }
+            pa.setXYZ(i, px, py, pz);
         }
+        geo.computeVertexNormals();
         const m = new THREE.Mesh(geo, cushion);
         m.name = 'chairSeatPad';
-        m.position.set(0, CHAIR_H - 0.038, -0.010);
+        m.position.set(0, CHAIR_H - 0.023, -0.010);
         return m;
     })();
     g.add(seatPad);
@@ -1867,9 +2089,53 @@ function buildChairs() {
     chairMeshes = [];
     SEATS.forEach(seat => {
         const rotY = Math.atan2(FOCUS.x - seat.x, FOCUS.z - seat.z);
-        // 椅子は奏者より 0.015m 後ろへ: 座面前縁は大腿前半の下、背は腰の後方に置く
+        // 座る深さは脚の長さ（身長）で変える。座高は全員 CHAIR_H のまま、
+        // 椅子の前後位置だけを動かす: 脚が短い人は座面の前寄りに浅く座り
+        // （椅子は後ろ・背もたれは遠い）、脚が長い人は奥に深く座る
+        // （椅子は前・背もたれは近い）。旧式は158cm以上で一律0.16m後ろ
+        // だったため、身長が違っても全員同じ座る位置に見えた。
+        // 深さの上限は大腿の幾何で決める: 付け根（骨盤の中・座面高+
+        // 大腿厚み×0.65・3cm前）から膝（足先+脛長）へ下りる大腿の
+        // 中心線に対し、座パッド前縁の上隅が大腿の下面に触れる位置まで
+        // しか前縁を出せない（それ以上は大腿が座パッドに埋まる）。
+        // 脚が短いほど膝が低く大腿が急に下りるので上限は浅くなり、
+        // 長いほど大腿が水平に近づいて深く座れる。チェロも同じ考え方で、
+        // 脚を開く分だけ前出しが減る。奏者と楽器の位置は変えない。
         const dir = new THREE.Vector3(FOCUS.x - seat.x, 0, FOCUS.z - seat.z).normalize();
-        const chair = makeChair(seat.x - dir.x * 0.015, seat.z - dir.z * 0.015, rotY);
+        const inp = readInputs(seat.role);
+        const hCm = inp.height;
+        const h = hCm * 0.01 / 1.039; // createMannequin と同じ縮尺
+        const legH = h * 0.45, half = legH / 2;
+        const torsoW = (inp.gender === 'male' ? 0.26 : 0.21) * (h / 1.7);
+        const thighT = torsoW * 0.4;
+        const hipY = CHAIR_H + thighT * 0.65, hipZ = 0.03;
+        const dy = Math.max(0.02, hipY - (0.01 + half)); // 付け根→膝の落差
+        const spread = seat.kind === 'cello' ? 0.27 : 0.10;
+        const dx = spread - torsoW * 0.25;
+        const fwd = Math.sqrt(Math.max(0.0025, half * half - dy * dy - dx * dx));
+        const cosA = Math.hypot(fwd, dx) / half; // 大腿の水平度
+        // 前縁上隅が大腿下面にほぼ触れる前出し量の上限。座パッドの上面
+        // 平坦部は前縁（椅子中心+0.188）よりベベル分8mm後ろで終わり、
+        // 前縁最前端は上面より8mm低い。旧式は前縁最前端の真上に上面が
+        // あるものとして数えていたため、実際より約1cm浅く止まっていた。
+        // 実形状（上面平坦部の前端＝前縁-8mm、ウォーターフォールで
+        // 前縁上面は約22mm下、クリアランス1mm）で数え直し、埋まらない
+        // 範囲で深くできる分を取り戻す。
+        const maxEdge = fwd * (hipY - (CHAIR_H - 0.021) - (thighT / 2 + 0.001) / cosA) / dy + 0.008;
+        // 希望の深さは身長に比例させ、上限で止める。2026-12-26に
+        // 「もう少しだけ深く」の指示で、前回の実際の前出しから2cm深く
+        // することを目標にした（希望値だけを2cm増やすと、上限で止まって
+        // いた身長では上限解放分まで深くなりすぎるため）。大腿が座
+        // パッドに埋まらない上限 maxEdge で止まる身長は、増やせる分だけ。
+        const oldWant = Math.max(-0.03, Math.min(0.075, (hCm - 145) * 0.0022));
+        const oldMax = fwd * (hipY - CHAIR_H - (thighT / 2 + 0.002) / cosA) / dy;
+        const oldBack = Math.max(0.085, Math.min(0.20, 0.188 - (hipZ + Math.min(oldWant, oldMax))));
+        // チェロは脚を開く分だけ大腿の角が座面前縁に当たりやすいため、
+        // 食い込みが出ない範囲として+1.1cmに抑える（他は+2cm）。
+        const wantEdge = (0.188 - oldBack - hipZ) + (seat.kind === 'cello' ? 0.011 : 0.02);
+        const edgeZ = hipZ + Math.min(wantEdge, maxEdge); // 奏者原点基準の前縁位置
+        const back = Math.max(0.065, Math.min(0.20, 0.188 - edgeZ)); // 前縁は椅子中心+0.188
+        const chair = makeChair(seat.x - dir.x * back, seat.z - dir.z * back, rotY);
         chairMeshes.push(chair);
         stageGroup.add(chair);
     });
@@ -2638,10 +2904,29 @@ function buildQuartet() {
 
 
 // ===== ポーズ =====
-function applyBodyShiftToLegs(entry, shift) {
-    entry.person.legs.forEach(leg => {
+function applyBodyShiftToLegs(entry, shift, Rq) {
+    const person = entry.person;
+    // 立奏は脚の付け根を骨盤（腰ピボット＋shift）の平行移動と回転に追随させる。
+    // 座奏は下半身ほぼ固定（2026-12-26 ユーザー決定）: お尻・大腿・脛・足は
+    // 静的な座り姿勢のまま動かさず、身体の動きは腰から上の回旋・前傾として
+    // 上半身だけに出す。旧座奏式は付け根だけに shift を足していたため、
+    // 胴体から最大約3.6cmずれて脚が胴体から離れて見えた。
+    // 座奏の付け根は胴体下端ではなく骨盤の中（大腿の厚みの0.65倍だけ上・
+    // 3cm前）に置く。胴体下端のままだと大腿の中心線が座面高と同じ高さから
+    // 下りるため、大腿が座パッド前部に埋まって見えた。付け根は胴体ボックス
+    // の内側にあるので、胴体との接続は切れない。チェロも同じ考え方で、
+    // 足先目標と膝の逃げ（胴を挟む構え）は従来通り。
+    const standing = playPos === 'standing' && entry.kind !== 'cello';
+    const pivot = new THREE.Vector3(0, person.userData.legH, 0);
+    person.legs.forEach(leg => {
         if (!leg.userData.basePos) leg.userData.basePos = leg.position.clone();
-        leg.position.copy(leg.userData.basePos).add(shift || new THREE.Vector3());
+        if (standing) {
+            leg.position.copy(pivot).add(shift || new THREE.Vector3())
+                .add(leg.userData.basePos.clone().sub(pivot).applyQuaternion(Rq || IDENTITY_Q));
+        } else {
+            const thighT = person.userData.width * 0.4; // 大腿ボックスの厚み
+            leg.position.copy(leg.userData.basePos).add(new THREE.Vector3(0, thighT * 0.65, 0.03));
+        }
     });
 }
 function poseLegsSeated(entry) {
@@ -2650,15 +2935,30 @@ function poseLegsSeated(entry) {
         const side = f === 0 ? -1 : 1;
         // チェロは脚を大きく開いて楽器を挟む
         const spread = entry.kind === 'cello' ? (entry.inst.footSpread ?? 0.27) : 0.10;
-        // 足先は股関節の真下から前方へ（チェロは inst.footZ、その他は 0.40m）、両足とも床 (world y=0) にフラット
-        let lx = side * spread, lz = entry.kind === 'cello' ? (entry.inst.footZ ?? 0.42) : 0.40;
+        const footLift = 0.01;
+        const hip0 = person.legs[f].position; // 座奏の付け根（骨盤の中、固定）
+        // バイオリン／ビオラの足先目標は身長ごとに決める。旧式は全員 z=0.40m
+        // 固定で、158〜171cmでは足先が膝より前に出て脛が斜めに垂れ、脛下端の
+        // 角だけが床に触れて足が浮いてぶら下がって見えた。脛がほぼ垂直に
+        // 下りる位置（膝の真下）に足先を置く: 膝高さ = footLift + 脛長、
+        // 大腿の前出し量は付け根の高さから膝までの落差で決まる。
+        // 120cmは大腿が急に下り、158cmは前出し約0.31m、200cmは大腿ほぼ水平で
+        // 前出し約0.43mになる。足は全員床 (world y=0) に接する。
+        // チェロは胴を挟む従来目標。
+        let lx = side * spread, lz;
+        if (entry.kind === 'cello') {
+            lz = entry.inst.footZ ?? 0.42;
+        } else {
+            const half = person.userData.legH / 2;
+            const dy = (p.y + hip0.y) - (footLift + half); // 付け根→膝の落差
+            const dxF = lx - hip0.x;
+            lz = hip0.z + Math.sqrt(Math.max(0.0025, half * half - dy * dy - dxF * dxF));
+        }
         // 足先目標が脚の届く範囲を超える身長では、水平方向だけを縮めて床接地を保つ
         // (従来チェロのみで、120cmのVn/Vaは足先が2〜3cm浮いていた)。
-        const footLift = 0.01;
-        const hip0 = person.legs[f].userData.basePos || person.legs[f].position;
         const dx = lx - hip0.x, dz = lz - hip0.z;
         const horiz = Math.hypot(dx, dz);
-        const maxHoriz = Math.sqrt(Math.max(0.01, Math.pow(person.userData.legH * 0.995, 2) - Math.pow(CHAIR_H - footLift, 2)));
+        const maxHoriz = Math.sqrt(Math.max(0.01, Math.pow(person.userData.legH * 0.995, 2) - Math.pow((p.y + hip0.y) - footLift, 2)));
         if (horiz > maxHoriz) { const k = maxHoriz / horiz; lx = hip0.x + dx * k; lz = hip0.z + dz * k; }
         const t = localToStage(person, lx, -p.y + footLift, lz);
         const S = hipPos(person, f);
@@ -2666,7 +2966,7 @@ function poseLegsSeated(entry) {
         // 2026-11-23 内股修正: バイオリン／ビオラはポールを「股関節→足先の水平方向」に置き、
         // 膝が太もも・脛と同じ垂直面に乗るようにする。真っ直ぐ前 (0,0,1) ポールでは膝が
         // 股関節→足先の直線より 1.7〜3.2cm 内側に入り内股に見えた（身長140〜200cmで実測）。
-        const hipL = person.legs[f].userData.basePos || person.legs[f].position;
+        const hipL = person.legs[f].position;
         const pole = entry.kind === 'cello' ? poleDir(person, side * (entry.inst.kneePoleX ?? 0.55), 0.30, 1.0) : poleDir(person, lx - hipL.x, 0, lz - hipL.z);
         poseLimb(person, person.legs[f], S, t, pole);
         // 脛ボックス下端の最下点が床 (y=0) に一致するよう目標高さを反復補正する
@@ -2719,7 +3019,10 @@ function effectiveStroke(entry, contactStage, uStage, desiredHalf) {
     const person = entry.person, inst = entry.inst;
     const limit = armTotalLen(person) * 0.97;
     const S = shoulderPos(person, 0);
-    const distAt = s => contactStage.clone().addScaledVector(uStage, s).distanceTo(S);
+    // チェロは持ち手オフセット（胴ローカル x -0.22 ≒ フロッグ方向へ0.22）だけ
+    // 実際の握りが遠ざかるため、到達判定にもその分を入れる
+    const gripAlong = entry.kind === 'cello' ? 0.22 : 0;
+    const distAt = s => contactStage.clone().addScaledVector(uStage, s + gripAlong).distanceTo(S);
     let base = inst.baseDist;
     if (distAt(base) > limit) {
         // 基準距離自体が届かない場合は、届く範囲で base を縮める
@@ -2729,8 +3032,11 @@ function effectiveStroke(entry, contactStage, uStage, desiredHalf) {
             base = lo;
         } else base = lo;
     }
-    // 弓先が接触点を最低 0.03m 越え、手が常にフロッグ側に残るよう半幅を抑える
-    let half = Math.min(desiredHalf, Math.max(0.02, inst.bowLen - base - 0.03), Math.max(0.02, base - 0.02));
+    // 毛の先端（握り原点から vn約0.656 / va約0.651 / vc約0.629m）が接触点を
+    // 最低0.03m越え、手が常にフロッグ側に残るよう半幅を抑える
+    const hairTip = entry.kind === 'cello' ? 0.629 : entry.kind === 'viola' ? 0.651 : 0.656;
+    let half = Math.min(desiredHalf, Math.max(0.02, hairTip - (base + gripAlong) - 0.03),
+                        Math.max(0.02, base + gripAlong - 0.02));
     const ok = hh => Math.max(distAt(base - hh), distAt(base + hh)) <= limit;
     if (!ok(half)) {
         let lo = 0, hi = half;
@@ -2739,18 +3045,66 @@ function effectiveStroke(entry, contactStage, uStage, desiredHalf) {
     }
     return { base, half };
 }
-// 弓を stage 子として配置: フロッグ＝右手の実位置、二重奏方式で毎フレーム「手→接触点」へ向ける（弓の -Z が接触点を指す）
-function placeBow(entry, axisStage, contactStage) {
+// 手の箱の目標を握り原点からずらす量 (person ローカル)。
+// 実物は手首を返して指が棹の上から被さり親指が下で支えるが、マネキンには
+// 指がないため、手の箱の目標を握りから手首方向へ半分ほど寄せ、棹が手の
+// 下部分 (指の付け根あたり) を通って手が上から被さって見えるようにする。
+// 元弓では手首が曲がって手が高く、先弓では手首が伸びて低くなる (二重奏と同一)。
+function bowHandOffsetLocal(entry, slide, flex) {
+    const inst = entry.inst;
+    const half = entry.kind === 'cello' ? 0.19 : entry.kind === 'viola' ? 0.245 : 0.25;
+    const tip = clamp01(0.5 + slide / (2 * half));
+    const U = frogDirLocal(entry);
+    return U.multiplyScalar(0.018 + 0.040 * tip + 0.026 * (flex || 0))
+        .addScaledVector(inst.liftDir, 0.068 - 0.036 * tip)
+        .addScaledVector(inst.neckDir, -0.014 * tip)
+        .multiplyScalar(0.48);
+}
+// 前腕の回内: 前腕の箱を軸まわりにねじり、手の上面が弓先側へ倒れて
+// 指が上から被さる向きに見せる。先弓ほど回内を強め、返しのしなりでも少し増やす。
+function bowPronation(entry, slide, flex, pizzW) {
+    const half = entry.kind === 'cello' ? 0.19 : entry.kind === 'viola' ? 0.245 : 0.25;
+    const tip = clamp01(0.5 + slide / (2 * half));
+    const twist = (0.50 + 0.30 * tip + 0.20 * (flex || 0)) * (1 - pizzW) + 0.15 * pizzW;
+    entry.person.arms[0].joint.quaternion.multiply(
+        new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), twist));
+}
+// 弓を stage 子として配置: 握り原点 gripStage を基準に、毛の面が弦側を向く
+// 基底 (z=接点→弓の元、y=弦から離れる向き) で置く。弓の方を手に対して
+// 下方向 (毛・フロッグ側) へずらし、手は上げない。f方向のずれは接弦点が
+// 弦の上を指板側へ移るだけなので接弦は保たれ、n方向のずれは僅かなピッチ
+// (弓先側を持ち上げる回転) で補償する。傾き (tilt) は毛の接弦ラインを
+// 軸にした回転として反映する (毛は弦の上に残り、棹だけが寝る)。
+function placeBow(entry, axisStage, contactStage, gripStage, downK = 1, tilt = 0) {
     const inst = entry.inst;
     const hand = handStage(entry.person);
-    const rel = contactStage.clone().sub(hand);
-    // 二重奏は閾値なしで常時「手→接触点」へ向ける。休符中の置き直しで手が接触点の
-    // 2〜3cm まで近づく場面でも狙いが外れないよう、閾値は極小に留める
+    const grip = gripStage || hand;
+    const rel = contactStage.clone().sub(grip);
     const axis = rel.length() >= 0.002 ? rel.normalize() : axisStage.clone().normalize();
-    inst.bow.position.copy(hand);
-    inst.bow.quaternion.copy(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), axis));
+    const zq = axis.clone().negate(); // 接点→弓の元
+    const yq = inst.liftDir.clone().applyQuaternion(entry.person.quaternion);
+    yq.addScaledVector(zq, -yq.dot(zq));
+    if (yq.lengthSq() < 1e-8) yq.set(0, 1, 0).addScaledVector(zq, -zq.y);
+    yq.normalize();
+    const xq = new THREE.Vector3().crossVectors(yq, zq);
+    const neckStage = inst.neckDir.clone().applyQuaternion(entry.person.quaternion);
+    inst.bow.position.copy(grip)
+        .addScaledVector(yq, -BOW_DOWN_N * downK)
+        .addScaledVector(neckStage, BOW_DOWN_F * downK);
+    // 握り位置: アルコもピチカート（downK→0）も緑の革巻き。
+    // downK は pizzW の補数なので、既存の0.3秒フェードで跳ばずに移る
+    if (inst.bow.userData.stick) {
+        const shift = BOW_GRIP_SHIFT + (BOW_PIZZ_GRIP_SHIFT - BOW_GRIP_SHIFT) * (1 - downK);
+        inst.bow.userData.stick.position.z = -shift * inst.bow.userData.k;
+    }
+    inst.bow.quaternion.copy(new THREE.Quaternion().setFromRotationMatrix(
+        new THREE.Matrix4().makeBasis(xq, yq, zq)));
+    inst.bow.quaternion.multiply(
+        new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), 0.012 * downK));
+    inst.bow.quaternion.multiply(
+        new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), tilt));
     inst.lastHandStage = hand;
-    inst.gripDist = inst.bow.position.distanceTo(hand); // 弓元〜腕先（常に0のはず）
+    inst.gripDist = inst.bow.position.distanceTo(hand); // 弓原点〜腕先 (手の寄せ分だけ離れる)
     inst.lastBowAxisStage = axis;
     inst.lastContactStage = contactStage.clone();
 }
@@ -2820,16 +3174,15 @@ function slideAt(entry, idx, beat, contactStage, uStage) {
     const prog = clamp01((sec - beatToSec(st.startBeat)) / st.durSec);
     const progW = bowProgAt(st, sec - beatToSec(st.startBeat) - 0.004);
     let slide = st.posStart + (st.posEnd - st.posStart) * progW;
+    // ピチカート中は現行版通り slide は保持位置のまま (次のアルコ開始位置へ
+    // 弓を用意する統一版の処理は、カクつきの原因として外した 2026-12-26)
     let lift = 0;
     const sounding = beat < g.beat + g.dur - 1e-9;
     const phase = clamp01((beat - g.beat) / Math.max(g.dur, 1e-6));
     if (sounding && st.artName === 'spiccato') {
-        // スピッカート: 発音の瞬間は接弦し、音の真ん中で小さく浮いて次へ着地する
-        const dSec = spanSec(g.beat, g.dur);
-        const phaseL = clamp01(phase - 0.075 / Math.max(dSec, 0.01));
-        const uB = clamp01((phaseL - 0.16) / 0.68);
-        const airB = (uB <= 0 || uB >= 1) ? 0 : Math.pow(Math.sin(Math.PI * uB), 1.6);
-        lift = airB * Math.max(0.004, Math.min(0.009, 0.003 + 0.007 * (st.dyn ?? 0.55)));
+        // スピッカート (統一仕様・二重奏の式): 発音で弦に当たり、後半は最大14mm跳ねて離れる
+        const u = clamp01(((sec - beatToSec(st.startBeat)) / st.durSec - 0.42) / 0.58);
+        lift = Math.max(lift, Math.pow(Math.sin(Math.PI * u), 2) * 0.014);
     }
     if (!sounding) {
         // 休符中: 次の弓の開始位置へ、浮かせながら置き直す（連続なら動かない）
@@ -2871,38 +3224,33 @@ function slideAt(entry, idx, beat, contactStage, uStage) {
     }
     if (ageSec >= 0 && ageSec < 0.06 && si > 0 && strokes[si - 1].dir !== st.dir)
         flex = st.dir * (1 - smooth(ageSec / 0.06)) * 0.7;
-    // 弓圧: 強弱＋アクセントを基礎に、元弓の自重・長い音の盛り上がりを重ねる
-    const frogness = clamp01(0.5 - slide / 0.42);
-    let press = 0.22 + 0.55 * (st.dyn ?? 0.55) + (st.accent || 0) * 0.25 + 0.18 * frogness;
-    if (spanSec(g.beat, g.dur) >= 1.2) press += 0.22 * Math.sin(Math.PI * phase);
+    // 弓圧・bite・接弦点 (統一仕様・二重奏の式を全楽器に適用):
+    // press = 0.08 + 0.72*dyn + 0.30*bite + 元弓の自重 0.10*(0.5-tip)、
+    // lane は指板寄り +28mm 〜 駒寄り -15mm。チェロだけ圧上限1.25を楽器係数として残す。
+    const dyn = g.dyn ?? st.dyn ?? 0.55;
     const ageNoteSec = Math.max(0, sec - beatToSec(g.beat));
+    const ndSec = spanSec(g.beat, g.dur);
+    const prevG = notes[idx - 1];
+    const head = !prevG || g.beat - (prevG.beat + prevG.dur) >= 0.75
+        || isBarHead(g.beat, beatsPerBarNow()) || ndSec >= 1.2;
     let bite = 0;
     if (sounding && g.art === 0) {
-        const biteAmp = ((st.phraseStart || st.barHead || spanSec(g.beat, g.dur) >= 1.2) ? 1.05
-            : Math.abs(g.beat % 1) < 1e-6 ? 0.68 : 0.42) * (0.65 + 0.65 * (g.dyn ?? 0.55));
-        const ageB = Math.max(0, ageNoteSec - 0.004);
-        bite = biteAmp * (spanSec(g.beat, g.dur) < 0.26 ? 0.55 : 1.0)
-            * smooth(Math.min(1, ageB / 0.055)) * Math.exp(-ageB / 0.16);
-        press += 0.30 * bite;
+        bite = (head ? 1.0 : 0.55) * (0.6 + 0.6 * dyn + (g.accent || 0) * 0.8)
+            * smooth(Math.min(1, ageNoteSec / 0.03)) * Math.exp(-ageNoteSec / 0.13);
         slide += st.dir * 0.006 * bite;
     }
-    // デタシェ: 音の切れ目で圧が抜ける（弓は弦上）
-    if (sounding && st.artName === 'detache') {
-        const dS = spanSec(g.beat, g.dur);
-        if (dS > 0.24 && dS <= 0.55 && phase > 0.72) {
-            const u = (phase - 0.72) / 0.28;
-            press -= 0.18 * Math.sin(Math.PI * u);
-        }
-    }
-    press = Math.max(0.05, Math.min(1.25, press));
-    // 接弦点: 強い音ほど駒寄り、弱い音ほど指板寄り（neckDir + が指板方向）
-    const lane = Math.max(-0.016, Math.min(0.016, (0.52 - (st.dyn ?? 0.55)) * 0.030));
+    const halfSlide = entry.kind === 'cello' ? 0.19 : entry.kind === 'viola' ? 0.245 : 0.25;
+    const tip = clamp01(0.5 + slide / (2 * halfSlide));
+    let press = 0.08 + 0.72 * dyn + 0.30 * bite + 0.10 * (0.5 - tip);
+    if (ndSec >= 1.2) press += 0.22 * (Math.sin(Math.PI * phase) - 0.5);
+    press = Math.max(0.05, Math.min(entry.kind === 'cello' ? 1.25 : 1.0, press));
+    const lane = 0.028 - 0.043 * clamp01((dyn - 0.15) / 0.75);
     // トレモロ: 音の区間内を約0.09秒周期の微小ストロークに分割する
     if (sounding && g.art === 1) {
         const tIn = sec - beatToSec(g.beat);
         const ph = (tIn / 0.09) % 2;
         const tri = ph < 1 ? ph : 2 - ph;
-        slide = (tri - 0.5) * Math.min(0.13, Math.max(0.04, st.width));
+        slide = (tri - 0.5) * Math.min(0.15, Math.max(0.04, st.width));
         lift = 0;
     }
     return { slide, lift, press, progW, stroke: st, bite, flex, lane,
@@ -2932,12 +3280,14 @@ function poseArmsRest(entry) {
     const grip = rt.grip;
     const S0 = shoulderPos(person, 0);
     inst.lastGripTarget = grip; inst.lastGripRatio = grip.distanceTo(S0) / armTotalLen(person);
-    poseLimb(person, person.arms[0], S0, grip, entry.kind === 'cello' ? celloBowArmPole(person, inst.celloRotY || 0) : poleDir(person, -0.5, -0.25, 1.0));
+    const handOff = bowHandOffsetLocal(entry, 0, 0).applyQuaternion(person.quaternion);
+    poseLimb(person, person.arms[0], S0, grip.clone().add(handOff), entry.kind === 'cello' ? celloBowArmPole(person, inst.celloRotY || 0) : poleDir(person, -0.5, -0.25, 1.0));
+    bowPronation(entry, 0, 0, 0);
     // 左手は最初の音のポジションに置く
     inst.lastLeftTarget = rt.left;
     const S1 = shoulderPos(person, 1);
     poseLimb(person, person.arms[1], S1, inst.lastLeftTarget, entry.kind === 'cello' ? celloLeftArmPole(person) : leftArmPole(person));
-    placeBow(entry, uStage.clone().negate(), rt.aim);
+    placeBow(entry, uStage.clone().negate(), rt.aim, grip, 1, 0.55 - 0.45 * 0.3);
 }
 
 // 演奏中の目配せ（二重奏方式を拍の決定的関数化）: 自パートに 2.0 秒以上の休符がある場合、
@@ -3231,7 +3581,7 @@ function posePlayer(entry, beat, active, cue, pi) {
         const idleQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.007 * br, 0, 0.004 * Math.sin(bt * Math.PI * 2 / 5.1 + ph)));
         const idleHeadQ = idleQ.clone().multiply(cueHeadQ(cue ? cue[pi] : null));
         entry.cameraGaze = cue && cue[pi] ? { yaw: cue[pi].yaw, pitch: cue[pi].pitch } : { yaw: 0, pitch: 0 };
-        applyBodyShiftToLegs(entry, null);
+        applyBodyShiftToLegs(entry, null, idleQ);
         if (playPos === 'seated' || entry.kind === 'cello') poseLegsSeated(entry); else poseLegsStanding(entry);
         refreshUpperBody(entry, idleQ, idleHeadQ, idleHeadQ);
         entry.lastSway = null; entry.inst.pizzPull = 0; entry.inst.idleBreath = br;
@@ -3269,9 +3619,9 @@ function posePlayer(entry, beat, active, cue, pi) {
         }
         if (END_FADE > 0) { sway.Rq.slerp(IDENTITY_Q, END_FADE); sway.headQ.slerp(IDENTITY_Q, END_FADE); face.headQ.slerp(IDENTITY_Q, END_FADE); sway.shift.multiplyScalar(1 - END_FADE); }
         entry.cameraGaze = { yaw: yawOff, pitch: pitchAdd };
-        applyBodyShiftToLegs(entry, sway.shift);
+        applyBodyShiftToLegs(entry, sway.shift, sway.Rq);
         if (playPos === 'seated' || entry.kind === 'cello') poseLegsSeated(entry); else poseLegsStanding(entry);
-        refreshUpperBody(entry, sway.Rq, sway.headQ, face.headQ, sway.shift);
+        refreshUpperBody(entry, sway.Rq, sway.headQ, face.headQ, sway.shift, sway.lagQ);
         // 修正34（2026-11-24 ユーザー指摘「めくる時、弓を持ってる方の腕が若干変」）:
         // 修正30の右肩打ち消しには評価順のバグがあった: a0.position.copy(piv).add(a0.position.clone()...)
         // では clone が copy 後の値（ピボットそのもの）を拾うため、右肩アンカーが腰ピボットへ飛び、
@@ -3290,12 +3640,13 @@ function posePlayer(entry, beat, active, cue, pi) {
     // 左手: ポジション方式の目標（ビブラートは二重奏の式、age は拍）
     const lh = lhAt(entry.partIdx, idx, beat);
     let vib = 0;
-    // ビブラートは押さえた長い音だけ（開放弦には掛からない）。強弱で速さと幅が変わる
-    if (!lh.open && spanSec(g.beat, g.dur) >= 0.6) {
+    // ビブラート (統一仕様・二重奏の式を全楽器に適用): 0.7秒以上の押さえた音だけ、
+    // 5.6Hz固定、振幅は強弱連動。開放弦・ピチカートには掛からない。
+    if (!lh.open && g.art !== 2 && spanSec(g.beat, g.dur) >= 0.7) {
         const ageSecV = Math.max(0, beatToSec(beat) - beatToSec(g.beat));
-        const ramp = smooth(Math.min(1, Math.max(0, ageSecV - 0.22) / 0.35));
-        const vibHz = 5.0 + 0.9 * (sa.dyn ?? 0.55);
-        vib = Math.sin(ageSecV * 2 * Math.PI * vibHz) * 0.006 * ramp * (0.7 + 0.5 * sa.press);
+        vib = Math.sin(2 * Math.PI * 5.6 * ageSecV) * 0.0075
+            * smooth(Math.min(1, Math.max(0, ageSecV - 0.18) / 0.4))
+            * (0.6 + 0.6 * (g.dyn ?? 0.55));
     }
     const lhTargetLocal = inst.neckHandBase.clone().addScaledVector(inst.neckDir, vib - lh.shift);
     // シフト中は左手がわずかに浮いて滑る（移動量に比例、最大約11mm）
@@ -3347,7 +3698,11 @@ function posePlayer(entry, beat, active, cue, pi) {
         aimLocal.addScaledVector(U, -sa.flex * 0.010);
     }
     let targetLocal = arcoLocal;
+    let pizzW = 0;
     if (g.art === 2) {
+        // ピチカートのアニメーションは公開中の現行版そのまま (2026-12-26 ユーザー指示で
+        // 統一版の余韻合算・移行smoothstep・弓の向きslerpを外して戻した)。
+        // 握り (緑の革巻き) は placeBow の downK=1-pizzW 側で維持する。
         // ピッツィカートの動き（2026-11-20 ユーザー要望: 音だけでなく「動きとして」ピッツにする）:
         // 弓は弓先を上向きにして弦から離し、手は弦の上（接触点から指板寄り 2.5cm・手前 3cm）へ置く。
         // 発音のたびに、直近のピッツ音からの経過で手を手前＋下へ最大 5.5cm 引いて戻す（指で弾く引き動作）。
@@ -3410,6 +3765,7 @@ function posePlayer(entry, beat, active, cue, pi) {
             .addScaledVector(inst.liftDir, hover + pull)
             .addScaledVector(U, follow * 0.38)
             .addScaledVector(new THREE.Vector3(0, -1, 0), pull * 0.55 + follow * 0.22);
+        pizzW = w;
         targetLocal = arcoLocal.clone().lerp(pizzLocal, w);
         // 弓の狙い: 弓先を上向きにして弦から離す保持方向へブレンド（全楽器共通。
         // 2026-11-20 ユーザー: チェロは上向きに弓を弦から離すし、バイオリン・ビオラもそんな感じ）
@@ -3417,6 +3773,9 @@ function posePlayer(entry, beat, active, cue, pi) {
         const heldAim = targetLocal.clone().addScaledVector(heldAxis, 0.5);
         aimLocal = aimLocal.clone().lerp(heldAim, w);
     }
+    const targetLocalNoOff = targetLocal.clone();
+    const handOffLocal = bowHandOffsetLocal(entry, slide, sa.flex).multiplyScalar(1 - pizzW);
+    targetLocal = targetLocal.clone().add(handOffLocal);
     const grip = localToStage(person, targetLocal.x, targetLocal.y, targetLocal.z);
     const S0 = shoulderPos(person, 0);
     // 最終安全クランプ: lift / 圧の沈みを加えた最終目標も腕の 97% 以内に収める
@@ -3430,7 +3789,7 @@ function posePlayer(entry, beat, active, cue, pi) {
     if (END_LIFT > 0 || END_FADE > 0) {
         endLd = inst.liftDir.clone().applyQuaternion(person.quaternion);
         if (END_LIFT > 0) grip.addScaledVector(endLd, END_LIFT);
-        if (END_FADE > 0) { endRt = restTargets(entry); grip.lerp(endRt.grip, END_FADE); inst.lastLeftTarget.lerp(endRt.left, END_FADE); }
+        if (END_FADE > 0) { endRt = restTargets(entry); grip.lerp(endRt.grip.clone().add(bowHandOffsetLocal(entry, 0, 0).applyQuaternion(person.quaternion)), END_FADE); inst.lastLeftTarget.lerp(endRt.left, END_FADE); }
     }
     // 速度連続スプリング: 目標の段差（弦切替・奏法切替・ページめくり）を速度の跳びなしに追随する。
     // 拍クロック駆動なので一時停止で凍結し、大きな拍ジャンプではスナップする。
@@ -3463,6 +3822,7 @@ function posePlayer(entry, beat, active, cue, pi) {
     poseLimb(person, person.arms[0], S0, grip, isCello
         ? poleDir(person, -1.4, -0.30 - elbowSlide * 0.8 * (1 - 0.4 * sa.fastness) + (1.5 - lh.elbowLevel) * 0.12, -0.40 + elbowSlide * 0.5)
         : bowArmPole(person, elbowSlide, sa.press, lh.elbowLevel, sa.fastness));
+    bowPronation(entry, slide, sa.flex, pizzW);
     const S1 = shoulderPos(person, 1);
     poseLimb(person, person.arms[1], S1, inst.lastLeftTarget, entry.kind === 'cello' ? celloLeftArmPole(person) : leftArmPole(person));
     const aimStage = localToStage(person, aimLocal.x, aimLocal.y, aimLocal.z);
@@ -3472,7 +3832,19 @@ function posePlayer(entry, beat, active, cue, pi) {
         if (END_LIFT > 0) aimStage.addScaledVector(endLd, END_LIFT * 0.85); // 弓全体が手と一緒に浮く（先端側は僅かに小さく）
         if (endRt) aimStage.lerp(endRt.aim, END_FADE);
     }
-    placeBow(entry, uStage.clone().negate(), aimStage);
+    // 弓原点のオフセットはピチカートでもアルコと同じ手の寄せ分を保つ
+    // (手の目標側の寄せは pizzW で消えるが、弓と手の相対位置は変えない。
+    //  アルコ時は handOffLocal と同一なので従来と全く同じ配置になる)
+    const bowGripStage = grip.clone().sub(bowHandOffsetLocal(entry, slide, sa.flex).applyQuaternion(person.quaternion));
+    // 弓の向きは現行版通り「手の目標→狙い点」で決める。弓原点は手の寄せ分だけ
+    // ずれているため、そのままだとピチカートで向きに寄せ分のずれが混ざる。
+    // pizzW の分だけ狙い点を平行移動し、アルコ (pizzW=0) は従来と同一にする。
+    if (pizzW > 0) {
+        const targetStageNoOff = localToStage(person, targetLocalNoOff.x, targetLocalNoOff.y, targetLocalNoOff.z);
+        aimStage.addScaledVector(bowGripStage.clone().sub(targetStageNoOff), pizzW);
+    }
+    placeBow(entry, uStage.clone().negate(), aimStage, bowGripStage, 1 - pizzW,
+        (0.55 - 0.45 * clamp01(sa.press)) * (1 - pizzW));
 }
 
 function poseAll(beat, active, cue = null) {
