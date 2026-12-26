@@ -1081,14 +1081,16 @@ function bodyMotionAt(partIdx, beat) {
     while (plan[i + 1] && plan[i + 1].t0 - LEAD <= sec) i++;
     const ph = plan[i], prev = plan[i - 1];
     out.index = i;
-    const len = Math.max(0.5, ph.t1 - ph.t0);
-    const T = Math.max(0.9, Math.min(2.6, 0.7 * len));
-    const amp = q => q ? q.side * (0.5 + 0.5 * q.weight) * (1 - 0.45 * smooth01((sec - q.t0 - 2) / 4)) : 0;
-    const k = smooth01((sec - (ph.t0 - LEAD)) / T);
-    out.sway = amp(prev) * (1 - k) + amp(ph) * k;
     const env = sec < ph.t0 ? 0 : sec < ph.tp ? smooth01((sec - ph.t0) / (ph.tp - ph.t0))
               : 1 - smooth01((sec - ph.tp) / Math.max(0.3, ph.t1 - ph.tp));
     out.lean = env * ph.weight;
+    // 左右の体重移動: フレーズごとに左右交互にはしない (とりあえず揺れて見えるため)。
+    // 各パートの強い句の山へ向かう時だけ同じ向きへ少し寄り、句の終わりで中央へ戻る
+    // (計画はパートごとなので山のタイミングはパートごとにずれる)。
+    // 弱い句ではほぼ動かず、入りの合図の前だけ反対へ僅かに溜める。
+    const drive = Math.max(0, ph.weight - 0.55) * 1.5;
+    out.sway = env * drive;
+    if (sec < ph.t0 && sec > ph.t0 - LEAD) out.sway -= 0.18 * ph.cue * smooth01((sec - (ph.t0 - LEAD)) / LEAD);
     for (const q of [ph, plan[i + 1]]) {
         if (!q) continue;
         const d = sec - q.t0;
@@ -1111,6 +1113,7 @@ const BODY_STANCE = { width: 1.5, leftZ: 0.045, rightZ: -0.025 };
 // 立奏は3人が同時に動くと動きがうるさく見えるため、1人あたりは二重奏より控えめに落とした
 // (骨盤shift最大3cm前後・腰回旋最大3°前後が目安。座奏・チェロは従来通り)。
 const BODY_AMP = 1.5;
+const LAT = 0.72;   // 左右の揺れだけ少し落とす倍率 (二重奏と共通。前後の寄り・沈み込みは不変)
 // 音の頭で体ごと食い込む量 (二重奏 bodyHitAt の移植): 小節頭・拍頭の強い音、長い音、
 // アクセントだけに反応し、0.12秒前から予備動作が入って発音直後に最大、約0.5秒で抜ける。
 // 拍の決定的関数なので平滑化テーブルに信号として載せられ、一時停止で凍結する。
@@ -1191,10 +1194,10 @@ function rawSwaySignals(entry, idx, g, beat, sa) {
     const waistX = (0.35 * oldWaistX + 0.65 * (0.006 + BODY_AMP * (0.058 * bm.lean - 0.042 * bm.lift
         + 0.008 * bm.pulse) - 0.055 * arch) * ampB) * (1 - 0.35 * release)
         + 0.038 * hit * ampB;
-    const waistY = (BODY_AMP * 0.050 * bm.sway * ampB
+    const waistY = LAT * (BODY_AMP * 0.050 * bm.sway * ampB
         + 0.11 * draw * bowBodyK + draw * 0.14 * bowLong * ampB) * (1 - 0.25 * release);
-    const waistZ = (BODY_AMP * (-0.024 * bm.sway + 0.022 * bm.lift) * ampB + pitchTilt
-        - 0.05 * draw * bowBodyK + draw * 0.08 * bowLong * ampB) * (1 - 0.25 * release);
+    const waistZ = (BODY_AMP * (-LAT * 0.024 * bm.sway + 0.022 * bm.lift) * ampB + pitchTilt
+        - LAT * 0.05 * draw * bowBodyK + LAT * draw * 0.08 * bowLong * ampB) * (1 - 0.25 * release);
     const crouch = 0.012 + (BODY_AMP * (-0.011 * bm.lift + 0.015 * bm.settle + 0.005 * bm.pulse) - 0.006 * arch) * standK;
     return {
         waistX, waistY, waistZ,
@@ -1204,7 +1207,7 @@ function rawSwaySignals(entry, idx, g, beat, sa) {
             + waistX * 0.22 + 0.014 * hit * standK,
         headY: waistY * 0.30,
         headZ: waistZ * 0.30,
-        shiftX: BODY_AMP * 0.036 * bm.sway * ampB + 0.04 * draw * bowBodyK,
+        shiftX: LAT * (BODY_AMP * 0.036 * bm.sway * ampB + 0.04 * draw * bowBodyK),
         shiftY: (standing ? -crouch : BODY_AMP * (0.004 * bm.lift - 0.005 * bm.settle) * ampB)
             - 0.013 * hit * ampB,
         shiftZ: (BODY_AMP * (0.006 * bm.lift - 0.016 * bm.lean) + 0.008 * arch) * ampB,
